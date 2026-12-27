@@ -86,7 +86,7 @@ public static class ClusterGridWorldSideScreen_Patch
         WorldContainer? world = entity != null ? entity.GetComponent<WorldContainer>() : null;
         ToolTip? tooltip = button.GetComponent<ToolTip>();
 
-        bool hasWorld = world != null;
+        bool hasWorld = world != null && PropertyTextures_FogOfWar_Patch.Available;
         bool isRestore = false;
         if (world != null)
         {
@@ -98,7 +98,8 @@ public static class ClusterGridWorldSideScreen_Patch
 
         if (tooltip != null)
         {
-            tooltip.SetSimpleTooltip(RevealText.Get(!hasWorld ? "world.unavailable" :
+            tooltip.SetSimpleTooltip(RevealText.Get(!PropertyTextures_FogOfWar_Patch.Available ? "error.terrain" :
+                !hasWorld ? "world.unavailable" :
                 isRestore ? "world.end.hint" : "world.preview.hint"));
         }
     }

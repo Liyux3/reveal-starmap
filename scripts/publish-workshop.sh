@@ -2,6 +2,7 @@
 # Publish a released version to the Workshop item and verify a subscriber install.
 # Usage: scripts/publish-workshop.sh VERSION NOTE_FILE         update ITEM
 #        scripts/publish-workshop.sh VERSION --new LISTING_DIR  create a private item instead
+#        scripts/publish-workshop.sh VERSION --cover IMAGE NOTE_FILE  replace ITEM's cover only
 # The Workshop ZIP must be the asset of GitHub release vVERSION, byte for byte. Each version
 # has one attempt folder; rerunning resumes it and never resubmits an unconfirmed commit.
 # A created item gets its gallery and public visibility on its web page, then becomes ITEM.
@@ -64,7 +65,26 @@ if [[ -f "$OUT/$ZIP_NAME" ]] && ! cmp -s "$OUT/$ZIP_NAME" "$OUT/$ZIP_NAME.downlo
   exit 1
 fi
 mv "$OUT/$ZIP_NAME.download" "$OUT/$ZIP_NAME"
+if [[ "$NOTE" != --cover ]]; then
+  python3 - "$OUT/$ZIP_NAME" <<'PY'
+import sys, zipfile
+with zipfile.ZipFile(sys.argv[1]) as archive:
+    if any(entry.is_dir() for entry in archive.infolist()):
+        sys.exit("ONI treats directory entries as files. Rebuild the Workshop ZIP with zip -D.")
+    if not {"mod.yaml", "mod_info.yaml", "RevealStarMap.dll"}.issubset(archive.namelist()) or archive.testzip():
+        sys.exit("Invalid Workshop ZIP or missing root files.")
+PY
+fi
 cc -O2 -Wall -Wextra -o "$OUT/workshop-publish" "$ROOT_DIR/scripts/workshop-publish.c"
+
+if [[ "$NOTE" == --cover ]]; then
+  IMAGE="${3:?usage: publish-workshop.sh VERSION --cover IMAGE NOTE_FILE}"
+  COVER_NOTE="${4:?usage: publish-workshop.sh VERSION --cover IMAGE NOTE_FILE}"
+  RECEIPT="$OUT/cover-$(date -u +%Y%m%dT%H%M%SZ).json"
+  "$OUT/workshop-publish" "$SDK" cover "$OWNER" "$ITEM" "$IMAGE" "$COVER_NOTE" "$RECEIPT"
+  printf 'Replaced the cover of %s.\nReceipt: %s\n' "$ITEM" "$RECEIPT"
+  exit 0
+fi
 
 if [[ "$NOTE" == --new ]]; then
   LISTING="${3:?usage: publish-workshop.sh VERSION --new LISTING_DIR}"

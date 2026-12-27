@@ -5,26 +5,40 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
+using HarmonyLib;
 using RevealStarMap.Runtime.Cards;
 using RevealStarMap.State;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace RevealStarMap.Runtime;
 
 // Prints collectible cards of what the player is looking at: the previewed asteroid, every
-// asteroid during Canvas preview (a set sheet), or otherwise the active world as explored.
+// asteroid during Canvas preview (paged set sheets), or otherwise the active world as explored.
 // Terrain comes from the game's own timelapse contract (Timelapser.Render): freeze the screen
 // and make the target the active world at the end of one frame, render the world cameras into
 // an offscreen texture at the end of the next, restore. The card itself is composed on the CPU.
 internal static class MapExport
 {
     private const int TerrainLongSide = 2400;
-    private static bool capturing, framing;
+    private const int SheetColumns = 4, Gap = 30, Margin = 80, Header = 240;
+    private const int MaxBufferedCards = 8;
+    internal const int MaxCardsPerSheet = 16;
+    private static readonly System.Reflection.FieldInfo? PendingScreenshot =
+        AccessTools.Field(typeof(Timelapser), "screenshotPending");
+    private static IEnumerator? current;
+    private static bool framing;
 
-    internal static bool Capturing => capturing;
+    internal static bool Capturing => current != null;
 
     // True only while the camera is held on an export frame; preview zoom limits pause meanwhile.
     internal static bool Framing => framing;
+
+    internal static int SheetCount(int cardCount) =>
+        cardCount <= 0 ? 0 : (cardCount + MaxCardsPerSheet - 1) / MaxCardsPerSheet;
+
+    internal static string SetSubject(string baseSubject, int pageIndex, int pageCount) =>
+        pageCount <= 1 ? baseSubject : $"{baseSubject} ({pageIndex + 1}-{pageCount})";
 
     // Whole pixels per cell keep tiles crisp; the long side lands near TerrainLongSide.
     internal static int PixelsPerCell(int widthCells, int heightCells, int maxTextureSize)
@@ -49,47 +63,95 @@ internal static class MapExport
     internal static void Trigger(MonoBehaviour host)
     {
         // Same readiness as the shortcuts: no capture during a world switch fade or another timelapse.
-        if (capturing || DebugHandler.TimelapseMode || CameraController.Instance == null ||
+        if (Capturing || DebugHandler.TimelapseMode || CameraController.Instance == null ||
             CameraController.Instance.activeFadeRoutine != null || ClusterManager.Instance == null) return;
-        host.StartCoroutine(Capture());
+        var timelapser = UnityEngine.Object.FindAnyObjectByType<Timelapser>();
+        if (timelapser != null && PendingScreenshot?.GetValue(timelapser) is true) return;
+        framing = true;
+        current = Capture();
+        try { host.StartCoroutine(Run(current)); }
+        catch { Cancel(); throw; }
+    }
+
+    // Unity can stop a coroutine on scene teardown without disposing the iterator.
+    // Explicitly dispose the active camera/worker session before the next save takes over.
+    internal static void Cancel()
+    {
+        IEnumerator? run = current;
+        current = null;
+        try { (run as IDisposable)?.Dispose(); }
+        catch (Exception e) { UnityEngine.Debug.LogWarning($"{RevealStarMapMod.Tag} Export cleanup failed: {e}"); }
+        finally { framing = false; }
+    }
+
+    private static IEnumerator Run(IEnumerator run)
+    {
+        try
+        {
+            while (current == run)
+            {
+                bool more;
+                try { more = run.MoveNext(); }
+                catch (Exception e)
+                {
+                    UnityEngine.Debug.LogError($"{RevealStarMapMod.Tag} Map export failed. {e}");
+                    RevealSessionCoordinator.Warn("error.export", e.GetBaseException().Message);
+                    yield break;
+                }
+                if (!more) yield break;
+                yield return run.Current;
+            }
+        }
+        finally { if (current == run) Cancel(); }
     }
 
     private static IEnumerator Capture()
     {
-        capturing = true;
+        using var art = new CardArt();
+        var composer = new CardComposer(art);
         CameraController camera = CameraController.Instance;
         Vector3 position = camera.transform.GetPosition();
         float zoom = camera.OrthographicSize;
+        Transform? follow = camera.followTarget;
         HashedString overlay = OverlayScreen.Instance != null ? OverlayScreen.Instance.mode : OverlayModes.None.ID;
         Camera? freeze = camera.timelapseFreezeCamera;
         Texture2D? frozen = null;
         bool timelapse = false;
         var timer = Stopwatch.StartNew();
-        var jobs = new List<Task<CardCanvas>>();
-        var cards = new List<CardData>();
-        bool restored = false;
+        // Limit simultaneously live supersampled canvases, independent of cluster size.
+        var slots = new System.Threading.SemaphoreSlim(Math.Max(1, Math.Min(4, Environment.ProcessorCount - 1)));
+        bool restored = false, ownsCamera = false;
         void Restore()
         {
             if (restored) return;
             restored = true;
             framing = false;
-            if (timelapse) DebugHandler.SetTimelapseMode(false);
-            camera.SnapTo(position, zoom);
-            if (OverlayScreen.Instance != null && OverlayScreen.Instance.mode != overlay) OverlayScreen.Instance.ToggleOverlay(overlay, false);
-            if (freeze != null) freeze.enabled = false;
-            if (frozen != null) UnityEngine.Object.Destroy(frozen);
+            if (!ownsCamera) return;
+            try
+            {
+                if (timelapse && ClusterManager.Instance != null) DebugHandler.SetTimelapseMode(false);
+                if (camera != null)
+                {
+                    camera.SnapTo(position, zoom);
+                    if (follow != null) camera.SetFollowTarget(follow);
+                }
+                if (OverlayScreen.Instance != null && OverlayScreen.Instance.mode != overlay)
+                    OverlayScreen.Instance.ToggleOverlay(overlay, false);
+            }
+            finally
+            {
+                if (freeze != null && frozen != null) freeze.enabled = false;
+                if (frozen != null) UnityEngine.Object.Destroy(frozen);
+            }
         }
-        CardArt.BindMainThread();
-        framing = true;
         bool set = RevealSessionCoordinator.IsCanvasPreviewActive;
         try
         {
             bool preview = set || RevealSessionCoordinator.ActiveMode == RevealPreviewMode.World;
-            List<CardData> cluster = CardData.ReadCluster(preview);
-            if (set) cards = cluster;
-            else
+            int id = RevealSessionCoordinator.ActiveMode == RevealPreviewMode.World
+                ? RevealSessionCoordinator.ActiveWorldId : ClusterManager.Instance.activeWorldId;
+            if (!set)
             {
-                int id = RevealSessionCoordinator.ActiveMode == RevealPreviewMode.World ? RevealSessionCoordinator.ActiveWorldId : ClusterManager.Instance.activeWorldId;
                 WorldContainer? world = ClusterManager.Instance.GetWorld(id);
                 if (world == null) yield break;
                 if (!preview && !AnyExplored(world.WorldOffset, world.WorldSize))
@@ -97,153 +159,231 @@ internal static class MapExport
                     RevealSessionCoordinator.Warn("export.empty");
                     yield break;
                 }
-                // Rocket interiors are not part of the set; they print as an unnumbered card.
-                cards.Add(cluster.FirstOrDefault(c => c.World.id == id) ?? CardData.Read(world, 0, cluster.Count, preview));
             }
-
+            var cards = CardData.ReadCluster(preview, set ? null : (int?)id);
+            if (cards.Count == 0) { RevealSessionCoordinator.Warn("export.empty"); yield break; }
             yield return SequenceUtil.WaitForEndOfFrame;
-            // Hold the current picture on screen and hide UI for the whole run.
-            if (freeze != null)
+            if (DebugHandler.TimelapseMode || (freeze != null && freeze.enabled)) yield break;
+            ownsCamera = true;
+            // Hold the current picture on screen and hide UI for the whole capture run.
+            if (freeze != null && Camera.main is Camera mainCamera && mainCamera.pixelWidth > 0 && mainCamera.pixelHeight > 0)
             {
-                frozen = new Texture2D(Camera.main.pixelWidth, Camera.main.pixelHeight, TextureFormat.RGB24, false);
-                frozen.ReadPixels(new Rect(0f, 0f, Camera.main.pixelWidth, Camera.main.pixelHeight), 0, 0);
+                frozen = new Texture2D(mainCamera.pixelWidth, mainCamera.pixelHeight, TextureFormat.RGB24, false);
+                frozen.ReadPixels(new Rect(0f, 0f, mainCamera.pixelWidth, mainCamera.pixelHeight), 0, 0);
                 frozen.Apply();
                 freeze.GetComponent<FillRenderTargetEffect>()?.SetFillTexture(frozen);
                 freeze.enabled = true;
             }
             OverlayScreen.Instance?.ToggleOverlay(OverlayModes.None.ID, false);
-            foreach (CardData card in cards)
+
+            // Paginate large clusters (e.g. 50 to 120 worlds in Infinite Galaxy) into
+            // 16-card sheets so peak RAM and PNG texture dimensions remain bounded.
+            int pageCount = set ? SheetCount(cards.Count) : 1;
+            long capturedMs = 0;
+            for (int page = 0; page < pageCount; page++)
             {
-                WorldContainer world = card.World;
-                Vector3 center = new Vector3(world.WorldOffset.x + world.WorldSize.x / 2f, world.WorldOffset.y + world.WorldSize.y / 2f, position.z);
-                // The override remembers the world it replaces, so leave it before entering the next one.
-                if (timelapse) DebugHandler.SetTimelapseMode(false);
-                DebugHandler.SetTimelapseMode(true, world.id);
-                timelapse = true;
-                camera.SnapTo(center, GridRevealRuntime.ComputeOrthoSize(world.WorldSize.x, world.WorldSize.y) + 4f);
-                CardArt.Pump();
-                yield return SequenceUtil.WaitForEndOfFrame;
-                CardCanvas? terrain = RenderTerrain(camera, world, center);
-                // The card's pixels are pure computation; compose it off the main thread.
-                jobs.Add(Task.Run(() => CardComposer.Compose(card, terrain)));
+                int pageStart = page * MaxCardsPerSheet;
+                int pageCards = set ? Math.Min(MaxCardsPerSheet, cards.Count - pageStart) : 1;
+                string setHeading = pageCount > 1
+                    ? $"{RevealText.Format("card.set", cards.Count)} ({page + 1}/{pageCount})"
+                    : RevealText.Format("card.set", cards.Count);
+                string subtitle = set
+                    ? $"{setHeading}     {RevealText.Format("export.cycle", cards[0].Cycle)}     {cards[0].Seed}"
+                    : string.Empty;
+                Task<CardCanvas>? sheet = set ? Task.Run(() => Sheet(cards[0], pageCards, art, subtitle)) : null;
+                CardCanvas? single = null;
+                var jobs = new List<Task>(pageCards);
+
+                for (int local = 0; local < pageCards; local++)
+                {
+                    while (jobs.Count >= MaxBufferedCards)
+                    {
+                        art.Pump();
+                        yield return SequenceUtil.WaitForEndOfFrame;
+                        for (int j = jobs.Count - 1; j >= 0; j--)
+                        {
+                            if (!jobs[j].IsCompleted) continue;
+                            jobs[j].GetAwaiter().GetResult();
+                            jobs.RemoveAt(j);
+                        }
+                    }
+                    int slot = local;
+                    CardData card = cards[pageStart + local];
+                    WorldContainer? world = ClusterManager.Instance.GetWorld(card.WorldId);
+                    if (world == null) continue;
+                    Vector3 center = new Vector3(world.WorldOffset.x + world.WorldSize.x / 2f, world.WorldOffset.y + world.WorldSize.y / 2f, position.z);
+                    if (timelapse) DebugHandler.SetTimelapseMode(false);
+                    timelapse = true;
+                    DebugHandler.SetTimelapseMode(true, world.id);
+                    camera.SnapTo(center, GridRevealRuntime.ComputeOrthoSize(world.WorldSize.x, world.WorldSize.y) + 4f);
+                    yield return SequenceUtil.WaitForEndOfFrame;
+                    Task<CardCanvas> readback = RenderTerrain(camera, world, center);
+                    art.Pump();
+                    jobs.Add(Task.Run(async () =>
+                    {
+                        CardCanvas terrain = await readback.ConfigureAwait(false);
+                        await slots.WaitAsync().ConfigureAwait(false);
+                        try
+                        {
+                            art.ThrowIfClosed();
+                            var paper = sheet == null ? null : await sheet.ConfigureAwait(false);
+                            art.ThrowIfClosed();
+                            terrain.FlipRows();
+                            for (int i = 0; i < terrain.P.Length; i++) terrain.P[i].a = 255;
+                            CardCanvas printed = composer.Compose(card, terrain);
+                            if (paper == null) single = printed;
+                            else paper.Composite(printed, Margin + slot % SheetColumns * (CardComposer.CW + Gap),
+                                Header + slot / SheetColumns * (CardComposer.CH + Gap));
+                        }
+                        finally { slots.Release(); }
+                    }));
+                }
+
+                // Release the camera as soon as the final terrain frame is in memory.
+                if (page == pageCount - 1)
+                {
+                    Restore();
+                    capturedMs = timer.ElapsedMilliseconds;
+                    UnityEngine.Debug.Log($"{RevealStarMapMod.Tag} Terrain: {cards.Count} frames across {pageCount} page(s); async readback supported: {SystemInfo.supportsAsyncGPUReadback}");
+                }
+
+                while (jobs.Any(j => !j.IsCompleted))
+                {
+                    art.Pump();
+                    yield return null;
+                }
+                foreach (Task job in jobs) job.GetAwaiter().GetResult();
+                CardCanvas output = sheet == null ? single! : sheet.GetAwaiter().GetResult();
+                Task<byte[]> encode = Task.Run(() => Encode(output));
+                while (!encode.IsCompleted)
+                {
+                    art.Pump();
+                    yield return null;
+                }
+                Save(encode.GetAwaiter().GetResult(), cards[0], pageCards, cards.Count, set, page, pageCount, timer, notify: page == pageCount - 1);
             }
-            Restore();
-            long captured = timer.ElapsedMilliseconds;
-            while (jobs.Any(j => !j.IsCompleted))
-            {
-                CardArt.Pump();
-                yield return null;
-            }
-            Task<CardCanvas>? failed = jobs.FirstOrDefault(j => j.IsFaulted);
-            if (failed != null)
-            {
-                Exception e = failed.Exception?.GetBaseException() ?? new Exception("unknown");
-                UnityEngine.Debug.LogError($"{RevealStarMapMod.Tag} Card composition failed. {e}");
-                RevealSessionCoordinator.Warn("error.export", e.Message);
-                yield break;
-            }
-            List<CardCanvas> printed = jobs.Select(j => j.Result).ToList();
-            UnityEngine.Debug.Log($"{RevealStarMapMod.Tag} Captured terrain in {captured} ms; cards composed in {timer.ElapsedMilliseconds - captured} ms.");
-            // Sheet layout and PNG encoding also run off the main thread; only type is served here.
-            Task<byte[]> encode = Task.Run(() => Encode(set ? Sheet(cards, printed) : printed[0]));
-            while (!encode.IsCompleted)
-            {
-                CardArt.Pump();
-                yield return null;
-            }
-            if (encode.IsFaulted)
-            {
-                Exception e = encode.Exception?.GetBaseException() ?? new Exception("unknown");
-                UnityEngine.Debug.LogError($"{RevealStarMapMod.Tag} Map export failed. {e}");
-                RevealSessionCoordinator.Warn("error.export", e.Message);
-                yield break;
-            }
-            Save(encode.Result, cards, set, timer);
+            UnityEngine.Debug.Log($"{RevealStarMapMod.Tag} Captured terrain in {capturedMs} ms; total export {timer.ElapsedMilliseconds} ms.");
         }
         finally
         {
             Restore();
-            CardArt.Clear();
-            capturing = false;
         }
     }
 
-    private static CardCanvas? RenderTerrain(CameraController camera, WorldContainer world, Vector3 center)
+    // The GPU can transfer one world while the camera frames the next. Each
+    // callback owns its texture and no game objects from the source save.
+    private static Task<CardCanvas> RenderTerrain(CameraController camera, WorldContainer world, Vector3 center)
     {
-        RenderTexture? map = null;
+        int width = world.WorldSize.x, height = world.WorldSize.y;
+        int limit = Math.Min(SystemInfo.maxTextureSize, 16384);
+        if (width <= 0 || height <= 0 || Math.Max(width, height) > limit)
+            throw new InvalidOperationException($"Unsupported terrain size: {width} x {height}");
+        int ppc = PixelsPerCell(width, height, limit);
+        var map = new RenderTexture(width * ppc, height * ppc, 24, RenderTextureFormat.ARGB32);
         RenderTexture active = RenderTexture.active;
+        bool requested = false;
         try
         {
-            int ppc = PixelsPerCell(world.WorldSize.x, world.WorldSize.y, Math.Min(SystemInfo.maxTextureSize, 16384));
-            map = new RenderTexture(world.WorldSize.x * ppc, world.WorldSize.y * ppc, 24, RenderTextureFormat.ARGB32);
             camera.SetPosition(center);
-            camera.OrthographicSize = world.WorldSize.y / 2f;
+            camera.OrthographicSize = height / 2f;
             camera.RenderForTimelapser(ref map);
-            var image = new Texture2D(map.width, map.height, TextureFormat.RGBA32, false);
-            RenderTexture.active = map;
-            image.ReadPixels(new Rect(0f, 0f, map.width, map.height), 0, 0);
-            CardCanvas terrain = CardCanvas.FromTexture(image);
-            UnityEngine.Object.Destroy(image);
-            for (int i = 0; i < terrain.P.Length; i++) terrain.P[i].a = 255;
-            return terrain;
-        }
-        catch (Exception exception)
-        {
-            UnityEngine.Debug.LogError($"{RevealStarMapMod.Tag} Terrain capture failed for {world.GetProperName()}. {exception}");
-            return null;
+            if (SystemInfo.supportsAsyncGPUReadback)
+            {
+                var done = new TaskCompletionSource<CardCanvas>(TaskCreationOptions.RunContinuationsAsynchronously);
+                try
+                {
+                    AsyncGPUReadback.Request(map, 0, TextureFormat.RGBA32, request =>
+                    {
+                        try
+                        {
+                            if (map == null) done.TrySetCanceled();
+                            else if (request.hasError) done.TrySetResult(ReadNow(map));
+                            else
+                            {
+                                var pixels = request.GetData<Color32>().ToArray();
+                                int w = map.width, h = map.height;
+                                done.TrySetResult(new CardCanvas(w, h, pixels));
+                            }
+                        }
+                        catch (Exception error) { done.TrySetException(error); }
+                        finally { Release(map); }
+                    });
+                    requested = true;
+                    return done.Task;
+                }
+                catch (Exception error)
+                {
+                    UnityEngine.Debug.LogWarning($"{RevealStarMapMod.Tag} Falling back to synchronous readback: {error.Message}");
+                }
+            }
+            return Task.FromResult(ReadNow(map));
         }
         finally
         {
             RenderTexture.active = active;
-            map?.Release();
+            if (!requested) Release(map);
         }
     }
 
-    // The whole cluster as one sheet: the colony's name in the game's header face over the cards.
-    private static CardCanvas Sheet(List<CardData> cards, List<CardCanvas> printed)
+    private static CardCanvas ReadNow(RenderTexture map)
     {
-        const int cols = 4, gap = 30, margin = 80, head = 240;
-        int rows = (printed.Count + cols - 1) / cols;
-        int w = 2 * margin + cols * CardComposer.CW + (cols - 1) * gap, h = head + rows * (CardComposer.CH + gap) + margin - gap;
+        RenderTexture active = RenderTexture.active;
+        try
+        {
+            RenderTexture.active = map;
+            var image = new Texture2D(map.width, map.height, TextureFormat.RGBA32, false);
+            try
+            {
+                image.ReadPixels(new Rect(0, 0, map.width, map.height), 0, 0);
+                return new CardCanvas(map.width, map.height, image.GetPixels32());
+            }
+            finally { UnityEngine.Object.Destroy(image); }
+        }
+        finally { RenderTexture.active = active; }
+    }
+
+    private static void Release(RenderTexture map)
+    {
+        if (map == null) return;
+        map.Release();
+        UnityEngine.Object.Destroy(map);
+    }
+
+    // Up to 16 cards per sheet: the colony's name in the game's header face over a 4-column grid.
+    private static CardCanvas Sheet(CardData first, int count, CardArt art, string subtitle)
+    {
+        int cols = Math.Min(SheetColumns, Math.Max(1, count));
+        int rows = (count + SheetColumns - 1) / SheetColumns;
+        int w = 2 * Margin + cols * CardComposer.CW + (cols - 1) * Gap;
+        int h = Header + rows * (CardComposer.CH + Gap) + Margin - Gap;
         var sheet = new CardCanvas(w, h, CardCanvas.Rgba(24, 22, 28));
-        CardData first = cards[0];
-        CardCanvas title = CardArt.Rim(CardArt.Text(first.Colony.ToUpperInvariant(), first.Colony.All(ch => ch < 128)
-            ? CardArt.Font("GRAYSTROKE REGULAR SDF") : Localization.FontAsset, 72), 3, CardCanvas.Rgba(23, 22, 28));
-        sheet.Composite(title, margin, 60);
-        CardCanvas sub = CardArt.Tint(CardArt.Text($"{RevealText.Format("card.set", cards.Count)}  ·  {RevealText.Format("export.cycle", first.Cycle)}  ·  {first.Seed}",
-            Localization.FontAsset, 26), CardCanvas.Rgba(170, 166, 156));
-        sheet.Composite(sub, margin + 4, 150);
-        for (int i = 0; i < printed.Count; i++)
-            sheet.Composite(printed[i], margin + i % cols * (CardComposer.CW + gap), head + i / cols * (CardComposer.CH + gap));
+        CardCanvas title = CardArt.Rim(art.Text(first.Colony.ToUpperInvariant(), 72, first.Colony.All(ch => ch < 128)),
+            3, CardCanvas.Rgba(23, 22, 28));
+        sheet.Composite(title, Margin, 60);
+        CardCanvas sub = CardArt.Tint(art.Text(subtitle, 26), CardCanvas.Rgba(170, 166, 156));
+        sheet.Composite(sub, Margin + 4, 150);
         return sheet;
     }
 
     private static byte[] Encode(CardCanvas image)
     {
-        var raw = new byte[image.W * image.H * 4];
-        for (int y = 0; y < image.H; y++)
-            for (int x = 0; x < image.W; x++)
-            {
-                Color32 c = image.P[y * image.W + x];
-                int o = ((image.H - 1 - y) * image.W + x) * 4;
-                raw[o] = c.r; raw[o + 1] = c.g; raw[o + 2] = c.b; raw[o + 3] = c.a;
-            }
-        return ImageConversion.EncodeArrayToPNG(raw, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_UNorm, (uint)image.W, (uint)image.H);
+        image.FlipRows();
+        return ImageConversion.EncodeArrayToPNG(image.P, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_UNorm, (uint)image.W, (uint)image.H);
     }
 
-    private static void Save(byte[] png, List<CardData> cards, bool set, Stopwatch timer)
+    private static void Save(byte[] png, CardData first, int pageCards, int totalCards, bool set, int page, int pageCount, Stopwatch timer, bool notify)
     {
         try
         {
             string folder = Path.Combine(Util.RootFolder(), "RevealStarMap", "exports");
             Directory.CreateDirectory(folder);
-            CardData first = cards[0];
-            string subject = set ? RevealText.Get("export.canvas") : first.Name;
+            string subject = set ? SetSubject(RevealText.Get("export.canvas"), page, pageCount) : first.Name;
             string path = Path.Combine(folder, FileName(first.Colony, subject, first.Cycle, name => File.Exists(Path.Combine(folder, name))));
-            File.WriteAllBytes(path, png);
-            UnityEngine.Debug.Log($"{RevealStarMapMod.Tag} Exported {cards.Count} card(s) in {timer.ElapsedMilliseconds} ms: {path}");
-            // The file is the result of an explicit action, so its location is always shown.
-            RevealSessionCoordinator.Warn("status.export.done", path);
+            using (var stream = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                stream.Write(png, 0, png.Length);
+            UnityEngine.Debug.Log($"{RevealStarMapMod.Tag} Exported {pageCards}/{totalCards} card(s) (page {page + 1}/{pageCount}) at {timer.ElapsedMilliseconds} ms: {path}");
+            if (notify)
+                RevealSessionCoordinator.ShowMessage("status.export.done", pageCount > 1 ? folder : path);
         }
         catch (Exception exception)
         {

@@ -1,8 +1,6 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
-using System.Threading;
 using System.Threading.Tasks;
 using TMPro;
 using UnityEngine;
@@ -11,43 +9,69 @@ namespace RevealStarMap.Runtime.Cards;
 
 // The game's own pixels for the card: UI sprites, starmap art and TextMeshPro type, each read
 // back into a CardCanvas through a render texture, so atlas or readability settings never matter.
-internal static class CardArt
+internal sealed class CardArt : IDisposable
 {
     private const int TextLayer = 31;
-    private static readonly Dictionary<string, CardCanvas?> Sprites = new Dictionary<string, CardCanvas?>();
-    private static readonly ConcurrentQueue<(Func<object?> Work, TaskCompletionSource<object?> Done)> Queue =
-        new ConcurrentQueue<(Func<object?>, TaskCompletionSource<object?>)>();
-    private static int mainThread = -1;
+    private readonly Dictionary<string, CardCanvas?> sprites = new Dictionary<string, CardCanvas?>();
+    private readonly Dictionary<(string, float, bool), CardCanvas> labels = new Dictionary<(string, float, bool), CardCanvas>();
+    private readonly Queue<(Func<CardCanvas?> Read, TaskCompletionSource<CardCanvas?> Done)> queue =
+        new Queue<(Func<CardCanvas?>, TaskCompletionSource<CardCanvas?>)>();
+    private TMP_FontAsset? titleFont;
+    private volatile bool closed;
 
-    internal static void Clear() => Sprites.Clear();
-
-    // Cards compose on worker threads; anything that touches Unity runs on the main thread,
-    // queued here and served once per frame by Pump.
-    internal static void BindMainThread() => mainThread = Thread.CurrentThread.ManagedThreadId;
-
-    private static T OnMain<T>(Func<T> work)
+    internal void ThrowIfClosed()
     {
-        if (Thread.CurrentThread.ManagedThreadId == mainThread) return work();
-        var done = new TaskCompletionSource<object?>();
-        Queue.Enqueue((() => work(), done));
-        return (T)done.Task.Result!;
+        if (closed) throw new OperationCanceledException();
     }
 
-    internal static void Pump()
+    // One queue per export. Dispose releases every waiting worker even when Unity stops
+    // the coroutine on a load; a late request cannot reach the next game's objects.
+    public void Dispose()
     {
-        while (Queue.TryDequeue(out var item))
+        lock (queue)
         {
-            try { item.Done.SetResult(item.Work()); }
-            catch (Exception exception) { item.Done.SetException(exception); }
+            closed = true;
+            while (queue.Count > 0) queue.Dequeue().Done.TrySetCanceled();
+        }
+        sprites.Clear();
+        labels.Clear();
+        titleFont = null;
+    }
+
+    private CardCanvas? OnMain(Func<CardCanvas?> read)
+    {
+        var done = new TaskCompletionSource<CardCanvas?>();
+        lock (queue)
+        {
+            ThrowIfClosed();
+            queue.Enqueue((read, done));
+        }
+        return done.Task.GetAwaiter().GetResult();
+    }
+
+    internal void Pump()
+    {
+        // Drain one batch. Requests made during this frame wait for the next frame.
+        int count;
+        lock (queue) count = queue.Count;
+        while (count-- > 0)
+        {
+            (Func<CardCanvas?> Read, TaskCompletionSource<CardCanvas?> Done) item;
+            lock (queue)
+            {
+                if (closed) return;
+                item = queue.Dequeue();
+            }
+            try { item.Done.TrySetResult(item.Read()); }
+            catch (Exception exception) { item.Done.TrySetException(exception); }
         }
     }
 
-    internal static TMP_FontAsset Font(string name) => OnMain(() =>
-        Resources.FindObjectsOfTypeAll<TMP_FontAsset>().FirstOrDefault(f => f.name == name) ?? Localization.FontAsset);
-
-    internal static CardCanvas? Sprite(Sprite? sprite) => sprite == null ? null : OnMain(() => SpriteNow(sprite));
-
-    internal static CardCanvas? WorldSprite(WorldContainer world) => OnMain(() => SpriteNow(world.GetComponent<ClusterGridEntity>()?.GetUISprite()));
+    internal CardCanvas? WorldSprite(int worldId) => OnMain(() =>
+    {
+        var world = ClusterManager.Instance.GetWorld(worldId);
+        return world == null ? null : SpriteNow(world.GetComponent<ClusterGridEntity>()?.GetUISprite());
+    });
 
     private static CardCanvas? SpriteNow(Sprite? sprite)
     {
@@ -56,23 +80,36 @@ internal static class CardArt
         Rect rect = sprite.textureRect;
         var rt = RenderTexture.GetTemporary(texture.width, texture.height, 0, RenderTextureFormat.ARGB32);
         RenderTexture previous = RenderTexture.active;
-        Graphics.Blit(texture, rt);
-        RenderTexture.active = rt;
-        var image = new Texture2D((int)rect.width, (int)rect.height, TextureFormat.RGBA32, false);
-        image.ReadPixels(rect, 0, 0);
-        RenderTexture.active = previous;
-        RenderTexture.ReleaseTemporary(rt);
-        CardCanvas canvas = CardCanvas.FromTexture(image);
-        UnityEngine.Object.Destroy(image);
-        return canvas;
+        try
+        {
+            Graphics.Blit(texture, rt);
+            RenderTexture.active = rt;
+            return ReadPixels(rect);
+        }
+        finally
+        {
+            RenderTexture.active = previous;
+            RenderTexture.ReleaseTemporary(rt);
+        }
     }
 
-    internal static CardCanvas? Prefab(string id) => OnMain(() =>
+    internal static CardCanvas ReadPixels(Rect rect)
     {
-        if (Sprites.TryGetValue(id, out CardCanvas? cached)) return cached;
+        var image = new Texture2D((int)rect.width, (int)rect.height, TextureFormat.RGBA32, false);
+        try
+        {
+            image.ReadPixels(rect, 0, 0);
+            return CardCanvas.FromTexture(image);
+        }
+        finally { UnityEngine.Object.Destroy(image); }
+    }
+
+    internal CardCanvas? Prefab(string id) => OnMain(() =>
+    {
+        if (sprites.TryGetValue(id, out CardCanvas? cached)) return cached;
         GameObject? prefab = Assets.TryGetPrefab(id);
         CardCanvas? art = prefab != null ? SpriteNow(Def.GetUISprite(prefab).first) : null;
-        Sprites[id] = art;
+        sprites[id] = art;
         return art;
     });
 
@@ -84,7 +121,14 @@ internal static class CardArt
     }
 
     // White text cropped to its ink, line height in pixels; tint and rim are applied by the caller.
-    internal static CardCanvas Text(string text, TMP_FontAsset font, float pixels) => OnMain(() => TextNow(text, font, pixels));
+    internal CardCanvas Text(string text, float pixels, bool title = false) => OnMain(() =>
+    {
+        var key = (text, pixels, title);
+        if (labels.TryGetValue(key, out var cached)) return cached;
+        if (title && titleFont == null)
+            titleFont = Resources.FindObjectsOfTypeAll<TMP_FontAsset>().FirstOrDefault(f => f.name == "GRAYSTROKE REGULAR SDF");
+        return labels[key] = TextNow(text, title && titleFont != null ? titleFont : Localization.FontAsset, pixels);
+    })!;
 
     private static CardCanvas TextNow(string text, TMP_FontAsset font, float pixels)
     {
@@ -120,18 +164,20 @@ internal static class CardArt
             lens.farClipPlane = 20f;
             lens.enabled = false;
             var rt = RenderTexture.GetTemporary(w, h, 24, RenderTextureFormat.ARGB32);
-            lens.targetTexture = rt;
-            lens.Render();
             RenderTexture previous = RenderTexture.active;
-            RenderTexture.active = rt;
-            var image = new Texture2D(w, h, TextureFormat.RGBA32, false);
-            image.ReadPixels(new Rect(0, 0, w, h), 0, 0);
-            RenderTexture.active = previous;
-            lens.targetTexture = null;
-            RenderTexture.ReleaseTemporary(rt);
-            CardCanvas canvas = CardCanvas.FromTexture(image);
-            UnityEngine.Object.Destroy(image);
-            return Crop(canvas);
+            try
+            {
+                lens.targetTexture = rt;
+                lens.Render();
+                RenderTexture.active = rt;
+                return Crop(ReadPixels(new Rect(0, 0, w, h)));
+            }
+            finally
+            {
+                RenderTexture.active = previous;
+                lens.targetTexture = null;
+                RenderTexture.ReleaseTemporary(rt);
+            }
         }
         finally
         {

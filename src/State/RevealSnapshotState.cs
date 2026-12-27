@@ -16,6 +16,13 @@ public sealed class RevealSnapshotState : KMonoBehaviour
     [Serialize]
     private int cameraSafetyVersion;
 
+    // A save taken mid-preview contains the temporary world and zoom in ONI's own
+    // camera record. Return to the player's view once, after ONI finishes loading.
+    [Serialize] private int returnWorld = -1;
+    [Serialize] private float returnX;
+    [Serialize] private float returnY;
+    [Serialize] private float returnZoom;
+
     [Serialize]
     private bool hasSnapshot;
 
@@ -132,10 +139,35 @@ public sealed class RevealSnapshotState : KMonoBehaviour
         snapshotPoints.Clear();
     }
 
-    internal void SetPreview(RevealPreviewMode mode, int worldId = -1)
+    internal void SetPreview(PreviewTarget target)
     {
-        previewMode = (int)mode;
-        previewWorldId = mode == RevealPreviewMode.World ? worldId : -1;
+        previewMode = (int)target.Mode;
+        previewWorldId = target.WorldId;
+        if (!target.UsesCamera) ClearReturnView();
+    }
+
+    internal void RememberView(int world, UnityEngine.Vector3 position, float zoom)
+    {
+        returnWorld = world;
+        returnX = position.x;
+        returnY = position.y;
+        returnZoom = zoom;
+    }
+
+    internal bool TryGetReturnView(out int world, out UnityEngine.Vector3 position, out float zoom)
+    {
+        world = returnWorld;
+        position = new UnityEngine.Vector3(returnX, returnY, -100f);
+        zoom = returnZoom;
+        return world >= 0 && zoom > 0 && !float.IsInfinity(zoom) &&
+            !float.IsNaN(returnX) && !float.IsInfinity(returnX) &&
+            !float.IsNaN(returnY) && !float.IsInfinity(returnY);
+    }
+
+    private void ClearReturnView()
+    {
+        returnWorld = -1;
+        returnX = returnY = returnZoom = 0;
     }
 
     internal void MarkCameraSafetyVersion(int version)

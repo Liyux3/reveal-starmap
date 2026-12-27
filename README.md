@@ -7,15 +7,18 @@ then put it back.
 - **Shift + F8** previews the canvas containing all worlds. Press again to return.
 - **Shift + F9** prints a collectible card of the asteroid you are viewing, made from its
   revealed terrain, geysers and game art; during the canvas preview it prints the whole set.
-  Rarity, foils and hidden variants follow the seed, so the same seed prints the same cards.
-- Select an asteroid and use **Preview map** or **End preview** in its details.
+  Edit the card title by renaming an asteroid. Its original generated name still determines its edition.
+- Select an asteroid and choose **Preview map**. Use the arrows or **Shift + [** and
+  **Shift + ]** to browse in collection order. **End preview** returns to the
+  original view even after several jumps.
 
 Exports go to `RevealStarMap/exports` in the game's data folder, next to `save_files`.
 
 Previews change only what is drawn. Exploration, research, telescope rewards and
 achievements stay as they were, and hidden areas do not start simulating, unlike debug
 mode. World and canvas previews restore your previous camera view when ended, end when
-you switch to another world, and close when reloading a save.
+you switch to another world, and close when reloading a save. Saving during a terrain
+preview records the original view for the next load. Starmap preview may persist.
 
 ## Configure Once
 
@@ -29,19 +32,28 @@ notifications can be enabled in Preferences; actionable errors remain visible.
 An optional **Starmap > Action > Permanent survey** setting makes the starmap shortcut
 permanently analyze the current map without another prompt. Its tooltip explains
 permanence, telescope rewards and navigation limits. Changing a setting or loading a
-save never performs analysis by itself. Ordinary preview controls stay the same.
+save never performs analysis by itself. If permanent survey shares a shortcut with another
+action, the shared key is paused. In Infinite Galaxy campaigns, turn off its debug
+commands or choose shortcuts outside Shift + F5 through F9.
 
-For details, see [behavior and data](docs/architecture.md) and
-[translation guidance](docs/localization.md).
+For details, see [design](DESIGN.md), [architecture](ARCHITECTURE.md),
+md).
 
 ## Release Status
 
-Latest package: [**0.5.0.0**](https://github.com/Liyux3/reveal-starmap/releases/tag/v0.5.0.0),
+Published version: [**0.6.0.0**](https://github.com/Liyux3/reveal-starmap/releases/tag/v0.6.0.0),
 on the [Workshop](https://steamcommunity.com/sharedfiles/filedetails/?id=3839074987) or as
-`RevealStarMap-0.5.0.0.zip` for a manual Local install. The
+`RevealStarMap-0.6.0.0.zip` for a manual Local install. The
 [first listing](https://steamcommunity.com/sharedfiles/filedetails/?id=3695988693) can no longer
 be installed or updated since an October upload converted its storage; it now points here, so
 unsubscribe from it.
+
+0.6.0 adds direct asteroid browsing (`Shift + [` / `Shift + ]` and overlay arrows), full-canvas
+biome rendering with scoped invalid-area stripe suppression, asynchronous GPU terrain readback,
+per-class Harmony fault isolation, live world-count sync for runtime-expanded clusters and
+automatic 16-card sheet pagination. It also includes the U60 terrain-fog delegate wrapper,
+directory-free Workshop ZIP archives for `KMod.ZipFile.TryCopyTo` and safe export recovery
+across mid-capture reloads.
 
 0.5.0 passed 54 managed checks and native acceptance on a fresh test universe and a
 long campaign copy: previews, single-card and full-set exports, unchanged exploration
@@ -51,7 +63,6 @@ saved-view restoration, camera bounds and the merged PLib options dialog.
 0.4.1 passed 48 managed checks and native acceptance on macOS with ONI U59-744825:
 actual Shift+F7/F8 input, planet buttons, camera restoration, save/reload, permanent
 rocket-route analysis and a real rocket flight, using the original mod profile.
-See [validation status](docs/progress.md).
 
 ## Development
 
@@ -69,7 +80,8 @@ Previous generated folders are moved to the system Trash.
 The build creates `dist/liyux.RevealStarMap`, a Local-install ZIP containing that
 folder and a separate `-workshop.zip` with package files at its root.
 
-ONI's Steam installer expects a legacy ZIP file, not a modern Workshop depot directory.
+For U59 and U60 compatibility, publish a legacy ZIP with files only and no explicit
+directory entries. The check script exercises the game's actual ZIP copier.
 Release in this order: raise the version, run `./scripts/check.sh`, tag and publish the
 GitHub release, then run `./scripts/publish-workshop.sh VERSION NOTE_FILE`. It sends the
 release's Workshop ZIP to item `3839074987` through the official uploader's legacy

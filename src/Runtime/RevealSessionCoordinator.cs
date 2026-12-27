@@ -1,9 +1,3 @@
-using System;
-using System.Collections;
-using System.Collections.Generic;
-using System.Reflection;
-using System.Threading;
-using HarmonyLib;
 using RevealStarMap.Patches;
 using RevealStarMap.State;
 using UnityEngine;
@@ -12,543 +6,177 @@ namespace RevealStarMap.Runtime;
 
 internal static class RevealSessionCoordinator
 {
-    private const int CurrentCameraSafetyVersion = 2;
+    private const int CurrentCameraSafetyVersion = 3;
+    private static volatile PreviewTarget target = PreviewTarget.None;
+    private static PreviewCamera? camera;
+    private static bool resumePending;
 
-    private static readonly AccessTools.FieldRef<CameraController, float> MaxOrthographicSizeRef =
-        AccessTools.FieldRefAccess<CameraController, float>("maxOrthographicSize");
-
-    private static readonly FieldInfo? SavedViewsField = AccessTools.Field(typeof(UserNavigation), "worldCameraPositions");
-
-    private static int activeMode;
-    private static int activeWorldId = -1;
-    private static bool pendingCameraSafetyMigration;
-    private static bool pendingForcedCameraReset;
-    private static bool switchingWorld;
-    private static bool cameraSnapshotValid;
-    private static Vector3 cameraSnapshotPosition;
-    private static float cameraSnapshotOrthographicSize;
-    private static float cameraSnapshotMaxOrthographicSize;
-    private static int cameraSnapshotWorldId = -1;
-    private static Dictionary<int, object>? savedViewsBefore;
-
-    internal static RevealPreviewMode ActiveMode => (RevealPreviewMode)Volatile.Read(ref activeMode);
-
-    internal static int ActiveWorldId => Volatile.Read(ref activeWorldId);
-
-    internal static bool IsStarMapPreviewActive => ActiveMode == RevealPreviewMode.StarMap;
-
-    internal static bool IsCanvasPreviewActive => ActiveMode == RevealPreviewMode.Canvas;
-
+    internal static PreviewTarget Target => target;
+    internal static RevealPreviewMode ActiveMode => target.Mode;
+    internal static int ActiveWorldId => target.WorldId;
+    internal static bool IsStarMapPreviewActive => target == PreviewTarget.StarMap;
+    internal static bool IsCanvasPreviewActive => target == PreviewTarget.Canvas;
     internal static event System.Action? PreviewChanged;
 
-    internal static bool IsWorldPreviewActive(int worldId)
-    {
-        return ActiveMode == RevealPreviewMode.World && ActiveWorldId == worldId;
-    }
+    private static RevealSnapshotState? State =>
+        SaveGame.Instance == null ? null : SaveGame.Instance.GetComponent<RevealSnapshotState>();
+
+    internal static bool IsWorldPreviewActive(int worldId) =>
+        target.Mode == RevealPreviewMode.World && target.WorldId == worldId;
 
     internal static void InitializeAndMigrate()
     {
-        ResetRuntimeState();
+        CleanupSession();
+        RevealSnapshotState? state = State;
+        if (state == null) return;
 
-        RevealSnapshotState? state = GetState();
-        if (state == null)
-        {
-            return;
-        }
-
-        RevealPreviewMode persistedMode = state.PreviewMode;
-        bool interruptedGridPreview = persistedMode == RevealPreviewMode.World || persistedMode == RevealPreviewMode.Canvas;
-        RevealPreviewMode migratedMode = persistedMode == RevealPreviewMode.StarMap
-            ? RevealPreviewMode.StarMap
-            : RevealPreviewMode.None;
-        int migratedWorldId = -1;
-
-        if (RevealSnapshotStore.ShouldRestore() && RevealSnapshotStore.Restore())
-        {
-            migratedMode = RevealPreviewMode.StarMap;
-            migratedWorldId = -1;
-        }
-
-        if (GridRevealSnapshotStore.HasActiveSnapshot())
-        {
-            GridRevealSnapshotKind legacyKind = GridRevealSnapshotStore.GetSnapshotKind();
-            int legacyWorldId = GridRevealSnapshotStore.GetSnapshotWorldId();
-            if (GridRevealSnapshotStore.Restore())
-            {
-                interruptedGridPreview = true;
-                Debug.Log($"{RevealStarMapMod.Tag} Restored legacy {legacyKind} reveal data for world {legacyWorldId}; the old preview ended during migration.");
-            }
-        }
-
-        state.SetPreview(migratedMode, migratedWorldId);
-        SetRuntimeMode(migratedMode, migratedWorldId);
-
-        if (interruptedGridPreview || state.CameraSafetyVersion < CurrentCameraSafetyVersion)
-        {
-            if (NormalizeCameraAfterInterruptedGridPreview(interruptedGridPreview))
-            {
-                state.MarkCameraSafetyVersion(CurrentCameraSafetyVersion);
-            }
-            else
-            {
-                pendingCameraSafetyMigration = true;
-                pendingForcedCameraReset = interruptedGridPreview;
-            }
-        }
-
-        if (migratedMode == RevealPreviewMode.StarMap)
-        {
-            RevealSnapshotStore.RefreshClusterMap();
-        }
+        var persisted = state.PreviewMode;
+        bool starMap = RevealSnapshotStore.ShouldRestore() && RevealSnapshotStore.Restore();
+        bool grid = GridRevealSnapshotStore.HasActiveSnapshot() && GridRevealSnapshotStore.Restore();
+        resumePending = grid || persisted == RevealPreviewMode.World || persisted == RevealPreviewMode.Canvas;
+        if (starMap || persisted == RevealPreviewMode.StarMap)
+            target = PreviewTarget.StarMap;
+        if (!resumePending) FinishLoad(state);
+        if (IsStarMapPreviewActive) RevealSnapshotStore.RefreshClusterMap();
+        PreviewChanged?.Invoke();
     }
 
-    internal static void ToggleStarMap()
+    private static void FinishLoad(RevealSnapshotState state)
     {
-        if (Game.Instance == null || Game.Instance.IsLoading()) return;
-        if (ActiveMode == RevealPreviewMode.StarMap)
-        {
-            EndPreview("status.star.off");
-            return;
-        }
-
-        BeginPreview(RevealPreviewMode.StarMap, -1);
-        Notify("status.star.on", RevealInput.FormatHotkey(RevealStarMapSettingsManager.Current.Modifier, RevealStarMapSettingsManager.Current.FunctionKey));
+        state.SetPreview(target);
+        state.MarkCameraSafetyVersion(CurrentCameraSafetyVersion);
+        resumePending = false;
     }
 
-    internal static void ToggleCanvas()
+    internal static bool Ready()
     {
-        if (Game.Instance == null || Game.Instance.IsLoading() || !Grid.IsInitialized())
-        {
-            return;
-        }
-
-        if (ActiveMode == RevealPreviewMode.Canvas)
-        {
-            EndPreview("status.canvas.off");
-            return;
-        }
-
-        BeginPreview(RevealPreviewMode.Canvas, -1);
-        Notify("status.canvas.on", RevealInput.FormatHotkey(RevealStarMapSettingsManager.Current.CanvasModifier, RevealStarMapSettingsManager.Current.CanvasFunctionKey));
-    }
-
-    internal static void ToggleWorld(WorldContainer world)
-    {
-        if (world == null || Game.Instance == null || Game.Instance.IsLoading() || !Grid.IsInitialized())
-        {
-            return;
-        }
-
-        string name = GridRevealRuntime.GetWorldName(world);
-        if (IsWorldPreviewActive(world.id))
-        {
-            EndPreview("status.world.off");
-            return;
-        }
-
-        BeginPreview(RevealPreviewMode.World, world.id);
-        GridRevealRuntime.FocusWorld(world);
-        Notify("status.world.on", name);
-    }
-
-    internal static void SwitchActiveWorld(int worldId)
-    {
-        if (ClusterManager.Instance == null) return;
-        switchingWorld = true;
-        try { ClusterManager.Instance.SetActiveWorld(worldId); }
-        finally { switchingWorld = false; }
-    }
-
-    // UserNavigation records the leaving world's camera when a change is announced. The returned
-    // view puts that record back afterwards, so a preview leaves no trace in where the game
-    // reopens each world. A change the player makes (world selector, notifications, rocket
-    // interiors) also ends the preview where they are going instead of pulling them back.
-    internal static SavedView? BeforeActiveWorldChange(int worldId)
-    {
-        if (ClusterManager.Instance == null || ClusterManager.Instance.activeWorldId == worldId) return null;
-        SavedView? view = cameraSnapshotValid ? SavedViewFor(ClusterManager.Instance.activeWorldId) : null;
-        RevealPreviewMode mode = ActiveMode;
-        if (!switchingWorld && (mode == RevealPreviewMode.World || mode == RevealPreviewMode.Canvas))
-        {
-            EndPreviewInternal(restoreCamera: false);
-            ReleaseCameraSnapshot();
-            Notify(mode == RevealPreviewMode.Canvas ? "status.canvas.off" : "status.world.off");
-        }
-
-        return view;
-    }
-
-    internal static void AfterActiveWorldChange(SavedView? view)
-    {
-        IDictionary? views = SavedViews();
-        if (view == null || views == null) return;
-        if (view.Value != null) views[view.World] = view.Value;
-        else views.Remove(view.World);
-    }
-
-    private static IDictionary? SavedViews()
-    {
-        UserNavigation? navigation = SaveGame.Instance == null ? null : SaveGame.Instance.GetComponent<UserNavigation>();
-        return navigation == null || SavedViewsField == null ? null : SavedViewsField.GetValue(navigation) as IDictionary;
-    }
-
-    private static SavedView? SavedViewFor(int world)
-    {
-        if (savedViewsBefore == null) return null;
-        if (world != cameraSnapshotWorldId)
-            return new SavedView(world, savedViewsBefore.TryGetValue(world, out object value) ? value : null);
-
-        // The world the preview began on reopens where the player was at that moment.
-        Type type = SavedViewsField!.FieldType.GetGenericArguments()[1];
-        object point = Activator.CreateInstance(type)!;
-        AccessTools.Field(type, "pos")?.SetValue(point, cameraSnapshotPosition);
-        AccessTools.Field(type, "orthoSize")?.SetValue(point, cameraSnapshotOrthographicSize);
-        return new SavedView(world, point);
-    }
-
-    internal sealed class SavedView
-    {
-        internal SavedView(int world, object? value)
-        {
-            World = world;
-            Value = value;
-        }
-
-        internal int World { get; }
-
-        // Null removes the record, as when the world had none before the preview.
-        internal object? Value { get; }
-    }
-
-    internal static void ResetRuntimeState()
-    {
-        Volatile.Write(ref activeMode, (int)RevealPreviewMode.None);
-        Volatile.Write(ref activeWorldId, -1);
-        pendingCameraSafetyMigration = false;
-        pendingForcedCameraReset = false;
-        cameraSnapshotValid = false;
-        cameraSnapshotWorldId = -1;
-        savedViewsBefore = null;
-    }
-
-    internal static void TryCompletePendingCameraSafetyMigration()
-    {
-        if (!pendingCameraSafetyMigration)
-        {
-            return;
-        }
-
-        RevealSnapshotState? state = GetState();
-        if (state == null)
-        {
-            return;
-        }
-
-        if (NormalizeCameraAfterInterruptedGridPreview(pendingForcedCameraReset))
-        {
-            state.MarkCameraSafetyVersion(CurrentCameraSafetyVersion);
-            pendingCameraSafetyMigration = false;
-            pendingForcedCameraReset = false;
-        }
+        if (!resumePending) return true;
+        RevealSnapshotState? state = State;
+        if (state == null || !PreviewCamera.Resume(state)) return false;
+        FinishLoad(state);
+        return true;
     }
 
     internal static void CleanupSession()
     {
-        RevealPreviewMode mode = ActiveMode;
-        SetRuntimeMode(RevealPreviewMode.None, -1);
-        CameraController? controller = CameraController.Instance;
-        if (controller != null && (mode == RevealPreviewMode.World || mode == RevealPreviewMode.Canvas))
-        {
-            if (controller.ignoreClusterFX)
-            {
-                controller.ToggleClusterFX();
-            }
-
-            controller.FreeCameraEnabled = false;
-            if (cameraSnapshotValid)
-            {
-                SetExactMaxOrthographicSize(controller, cameraSnapshotMaxOrthographicSize);
-                if (ClusterManager.Instance != null && ClusterManager.Instance.activeWorldId == cameraSnapshotWorldId)
-                {
-                    controller.SnapTo(cameraSnapshotPosition, cameraSnapshotOrthographicSize);
-                    ConstrainCameraToActiveWorld();
-                }
-            }
-        }
-
-        ResetRuntimeState();
+        PreviewLighting.Cleanup();
+        target = PreviewTarget.None;
+        resumePending = false;
+        camera = null; // Scene teardown owns the old camera. Never touch a new scene's singleton.
     }
 
-    internal static void EnforcePreviewZoomLimit(CameraController controller)
+    internal static void ToggleStarMap()
     {
-        if (Game.Instance == null || Game.Instance.IsLoading() || MapExport.Framing) return;
-        float limit;
-        if (ActiveMode == RevealPreviewMode.Canvas && Grid.IsInitialized())
-        {
-            limit = GridRevealRuntime.ComputeOrthoSize(Grid.WidthInCells, Grid.HeightInCells);
-        }
-        else if (ActiveMode == RevealPreviewMode.World && ClusterManager.Instance != null)
-        {
-            WorldContainer? world = ClusterManager.Instance.GetWorld(ActiveWorldId);
-            if (world == null)
-            {
-                return;
-            }
-
-            limit = GridRevealRuntime.ComputeOrthoSize(world.Width, world.Height);
-        }
-        else
-        {
-            return;
-        }
-
-        MaxOrthographicSizeRef(controller) = limit;
-        if (controller.targetOrthographicSize > limit || controller.OrthographicSize > limit)
-            controller.SnapTo(controller.transform.GetPosition(), Mathf.Min(controller.targetOrthographicSize, limit));
+        bool ending = IsStarMapPreviewActive;
+        if (!Transition(ending ? PreviewTarget.None : PreviewTarget.StarMap)) return;
+        var settings = RevealStarMapSettingsManager.Current;
+        if (ending) Notify("status.star.off");
+        else Notify("status.star.on", RevealInput.FormatHotkey(settings.Modifier, settings.FunctionKey));
     }
 
-    private static void BeginPreview(RevealPreviewMode mode, int worldId)
+    internal static void ToggleCanvas()
     {
-        RevealPreviewMode previousMode = ActiveMode;
-        bool previousWasGridPreview = previousMode == RevealPreviewMode.World || previousMode == RevealPreviewMode.Canvas;
-        bool nextIsGridPreview = mode == RevealPreviewMode.World || mode == RevealPreviewMode.Canvas;
+        bool ending = IsCanvasPreviewActive;
+        if (!Transition(ending ? PreviewTarget.None : PreviewTarget.Canvas)) return;
+        var settings = RevealStarMapSettingsManager.Current;
+        if (ending) Notify("status.canvas.off");
+        else Notify("status.canvas.on", RevealInput.FormatHotkey(settings.CanvasModifier, settings.CanvasFunctionKey));
+    }
 
-        EndPreviewInternal(restoreCamera: !(previousWasGridPreview && nextIsGridPreview));
-        if (nextIsGridPreview && !previousWasGridPreview)
+    internal static void ToggleWorld(WorldContainer world)
+    {
+        if (world == null || ClusterManager.Instance == null || ClusterManager.Instance.GetWorld(world.id) != world) return;
+        bool ending = IsWorldPreviewActive(world.id);
+        if (!Transition(ending ? PreviewTarget.None : PreviewTarget.World(world.id), world)) return;
+        if (ending) Notify("status.world.off");
+        else Notify("status.world.on", GridRevealRuntime.GetWorldName(world));
+    }
+
+    internal static void EndTerrain()
+    {
+        if (!target.UsesCamera) return;
+        bool canvas = IsCanvasPreviewActive;
+        if (Transition(PreviewTarget.None)) Notify(canvas ? "status.canvas.off" : "status.world.off");
+    }
+
+    private static bool Transition(PreviewTarget next, WorldContainer? world = null, bool returnHome = true)
+    {
+        if (MapExport.Framing || Game.Instance == null || Game.Instance.IsLoading() || !Ready()) return false;
+        RevealSnapshotState? state = State;
+        if (state == null) return false;
+        if (next.UsesCamera)
         {
-            CaptureCameraSnapshot();
+            if (!Grid.IsInitialized() || CameraController.Instance == null || ClusterManager.Instance == null) return false;
+            if (next == PreviewTarget.Canvas && !CanvasZonePreview.Available)
+            {
+                Warn("error.canvas");
+                return false;
+            }
+            if (!PropertyTextures_FogOfWar_Patch.Available)
+            {
+                Warn("error.terrain");
+                return false;
+            }
+            camera ??= new PreviewCamera(CameraController.Instance, state);
         }
 
-        GetState()?.SetPreview(mode, worldId);
-        SetRuntimeMode(mode, worldId);
-
-        if (mode == RevealPreviewMode.Canvas)
-        {
-            FocusCanvas();
-        }
-        else if (mode == RevealPreviewMode.World)
-        {
-            PrepareWorldCamera(worldId);
-        }
-        else if (mode == RevealPreviewMode.StarMap)
-        {
+        var previous = target;
+        int beforeWorld = ClusterManager.Instance == null ? -1 : ClusterManager.Instance.activeWorldId;
+        target = next;
+        state.SetPreview(next);
+        if (previous == PreviewTarget.StarMap || next == PreviewTarget.StarMap)
             RevealSnapshotStore.RefreshClusterMap();
-        }
-    }
-
-    private static void EndPreview(string notification)
-    {
-        EndPreviewInternal(restoreCamera: true);
-        Notify(notification);
-    }
-
-    private static void EndPreviewInternal(bool restoreCamera)
-    {
-        RevealPreviewMode previousMode = ActiveMode;
-        SetRuntimeMode(RevealPreviewMode.None, -1);
-        GetState()?.SetPreview(RevealPreviewMode.None);
-
-        if (previousMode == RevealPreviewMode.StarMap)
+        if (next.UsesCamera) camera!.Frame(world);
+        else if (camera != null)
         {
-            RevealSnapshotStore.RefreshClusterMap();
+            try { camera.Release(returnHome); }
+            finally { camera = null; }
         }
-
-        if (restoreCamera && (previousMode == RevealPreviewMode.World || previousMode == RevealPreviewMode.Canvas))
-        {
-            RestoreCameraSnapshot();
-        }
-
+        if ((previous == PreviewTarget.Canvas || next == PreviewTarget.Canvas) && returnHome &&
+            ClusterManager.Instance != null && ClusterManager.Instance.activeWorldId == beforeWorld)
+            CanvasZonePreview.Refresh();
         CameraController.Instance?.VisibleArea.Update();
-    }
-
-    private static void SetRuntimeMode(RevealPreviewMode mode, int worldId)
-    {
-        Volatile.Write(ref activeWorldId, mode == RevealPreviewMode.World ? worldId : -1);
-        Volatile.Write(ref activeMode, (int)mode);
         PreviewChanged?.Invoke();
+        return true;
     }
 
-    private static void FocusCanvas()
+    internal static System.Action? BeforeActiveWorldChange(int worldId)
     {
-        CameraController? controller = CameraController.Instance;
-        if (controller == null)
-        {
-            return;
-        }
+        if (MapExport.Framing) MapExport.Cancel();
+        if (camera == null || ClusterManager.Instance == null || ClusterManager.Instance.activeWorldId == worldId)
+            return null;
 
-        ManagementMenu.Instance?.CloseAll();
-        if (!controller.ignoreClusterFX)
+        var restore = camera.PreserveNavigation(ClusterManager.Instance.activeWorldId, worldId, target.UsesCamera);
+        if (!camera.Switching && target.UsesCamera)
         {
-            controller.ToggleClusterFX();
+            bool canvas = IsCanvasPreviewActive;
+            if (Transition(PreviewTarget.None, returnHome: false))
+                Notify(canvas ? "status.canvas.off" : "status.world.off");
         }
-
-        controller.FreeCameraEnabled = false;
-        float zoom = GridRevealRuntime.ComputeOrthoSize(Grid.WidthInCells, Grid.HeightInCells);
-        SetExactMaxOrthographicSize(controller, zoom);
-        controller.SnapTo(new Vector3(Grid.WidthInCells / 2f, Grid.HeightInCells / 2f, -100f), zoom);
-        CameraControllerVanillaBounds.Apply(controller);
+        return restore;
     }
 
-    private static void PrepareWorldCamera(int worldId)
-    {
-        CameraController? controller = CameraController.Instance;
-        WorldContainer? world = ClusterManager.Instance?.GetWorld(worldId);
-        if (controller == null || world == null)
-        {
-            return;
-        }
-
-        if (controller.ignoreClusterFX)
-        {
-            controller.ToggleClusterFX();
-        }
-
-        controller.FreeCameraEnabled = false;
-        SetExactMaxOrthographicSize(controller, GridRevealRuntime.ComputeOrthoSize(world.Width, world.Height));
-    }
-
-    private static void CaptureCameraSnapshot()
-    {
-        CameraController? controller = CameraController.Instance;
-        if (controller == null)
-        {
-            cameraSnapshotValid = false;
-            return;
-        }
-
-        cameraSnapshotValid = true;
-        cameraSnapshotPosition = controller.transform.GetPosition();
-        cameraSnapshotOrthographicSize = controller.OrthographicSize;
-        cameraSnapshotMaxOrthographicSize = MaxOrthographicSizeRef(controller);
-        cameraSnapshotWorldId = ClusterManager.Instance != null ? ClusterManager.Instance.activeWorldId : -1;
-        IDictionary? views = SavedViews();
-        savedViewsBefore = null;
-        if (views != null && views.GetType().IsGenericType)
-        {
-            savedViewsBefore = new Dictionary<int, object>();
-            foreach (DictionaryEntry entry in views) savedViewsBefore[(int)entry.Key] = entry.Value;
-        }
-    }
-
-    private static void RestoreCameraSnapshot()
-    {
-        if (!cameraSnapshotValid)
-        {
-            return;
-        }
-
-        CameraController? controller = CameraController.Instance;
-        if (controller != null)
-        {
-            if (controller.ignoreClusterFX)
-            {
-                controller.ToggleClusterFX();
-            }
-
-            controller.FreeCameraEnabled = false;
-            SetExactMaxOrthographicSize(controller, cameraSnapshotMaxOrthographicSize);
-            if (ClusterManager.Instance != null && ClusterManager.Instance.GetWorld(cameraSnapshotWorldId) != null)
-            {
-                SwitchActiveWorld(cameraSnapshotWorldId);
-                controller.SnapTo(cameraSnapshotPosition, cameraSnapshotOrthographicSize);
-            }
-            ConstrainCameraToActiveWorld();
-        }
-
-        cameraSnapshotValid = false;
-        cameraSnapshotWorldId = -1;
-        savedViewsBefore = null;
-    }
-
-    // Ends a grid preview where the player navigated: normal camera rules return, the view stays.
-    private static void ReleaseCameraSnapshot()
-    {
-        CameraController? controller = CameraController.Instance;
-        if (controller != null)
-        {
-            if (controller.ignoreClusterFX)
-            {
-                controller.ToggleClusterFX();
-            }
-
-            controller.FreeCameraEnabled = false;
-            if (cameraSnapshotValid)
-            {
-                SetExactMaxOrthographicSize(controller, cameraSnapshotMaxOrthographicSize);
-                // The destination may have no saved view yet; UserNavigation then opens it at
-                // the current target zoom, which should be the player's, not the preview's.
-                controller.SnapTo(controller.transform.GetPosition(), cameraSnapshotOrthographicSize);
-            }
-        }
-
-        cameraSnapshotValid = false;
-        cameraSnapshotWorldId = -1;
-        savedViewsBefore = null;
-    }
-
-
-    private static RevealSnapshotState? GetState()
-    {
-        return SaveGame.Instance == null ? null : SaveGame.Instance.GetComponent<RevealSnapshotState>();
-    }
+    internal static void EnforcePreviewZoomLimit() => camera?.EnforceLimit(target);
 
     internal static void Notify(string key, params object[] values)
     {
-        string body = RevealText.Format(key, values);
-        Debug.Log($"{RevealStarMapMod.Tag} {body}");
-        if (Messenger.Instance == null || RevealStarMapSettingsManager.Current.Feedback != ActionFeedback.EveryAction) return;
-        Messenger.Instance.QueueMessage(new RevealStarMapMessage(key, values));
+        Debug.Log($"{RevealStarMapMod.Tag} {RevealText.Format(key, values)}");
+        if (RevealStarMapSettingsManager.Current.Feedback == ActionFeedback.EveryAction)
+            ShowMessage(key, values);
     }
 
     internal static void Warn(string key, params object[] values)
     {
         Debug.LogWarning($"{RevealStarMapMod.Tag} {RevealText.Format(key, values)}");
-        Messenger.Instance?.QueueMessage(new RevealStarMapMessage(key, values));
+        ShowMessage(key, values);
     }
 
-    private static void ConstrainCameraToActiveWorld()
+    // Use the screen's native notification path without serializing transient UI or
+    // local export paths into Messenger's save queue. It can't resolve mod types on load.
+    internal static void ShowMessage(string key, params object[] values)
     {
-        CameraController? controller = CameraController.Instance;
-        if (controller != null)
-        {
-            controller.FreeCameraEnabled = false;
-            CameraControllerVanillaBounds.Apply(controller);
-        }
-    }
-
-    private static void SetExactMaxOrthographicSize(CameraController controller, float size)
-    {
-        controller.SetMaxOrthographicSize(size);
-        MaxOrthographicSizeRef(controller) = size;
-    }
-
-    private static bool NormalizeCameraAfterInterruptedGridPreview(bool forceResetZoom)
-    {
-        CameraController? controller = CameraController.Instance;
-        if (controller == null || Camera.main == null ||
-            Game.Instance == null || Game.Instance.IsLoading() ||
-            ClusterManager.Instance == null || ClusterManager.Instance.activeWorld == null)
-        {
-            return false;
-        }
-
-        bool hadIgnoredClusterFx = controller.ignoreClusterFX;
-        bool hadFreeCamera = controller.FreeCameraEnabled;
-        float maxZoom = MaxOrthographicSizeRef(controller);
-        bool hadCanvasZoom = maxZoom > 250f || controller.targetOrthographicSize > 250f;
-
-        if (hadIgnoredClusterFx)
-        {
-            controller.ToggleClusterFX();
-        }
-
-        controller.FreeCameraEnabled = false;
-        float restoredMaxZoom = forceResetZoom || hadIgnoredClusterFx || hadFreeCamera || hadCanvasZoom ? 20f : maxZoom;
-        controller.SetMaxOrthographicSize(restoredMaxZoom);
-        float restoredZoom = Mathf.Min(controller.targetOrthographicSize, restoredMaxZoom);
-        controller.SnapTo(controller.transform.GetPosition(), restoredZoom);
-        ConstrainCameraToActiveWorld();
-        Debug.Log($"{RevealStarMapMod.Tag} Camera bounds normalized after preview migration.");
-        return true;
+        var screen = NotificationScreen.Instance;
+        if (screen != null && NotificationManager.Instance != null)
+            screen.GetComponent<Notifier>()?.Add(new MessageNotification(new RevealStarMapMessage(key, values)));
     }
 }

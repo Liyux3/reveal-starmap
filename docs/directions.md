@@ -1,5 +1,7 @@
 # Directions
 
+[Intent and acceptance criteria](../DESIGN.md)
+
 ## Position
 
 Reveal StarMap lets a player look at everything and then put it back. Previews change
@@ -52,8 +54,8 @@ Each line gives value, cost and fit with the mod's quiet, native style.
 5. Survey radius. Permanent survey only within a chosen distance of explored space.
    Value: a fairer middle ground. Cost: low. Fit: low, since it adds a setting few need.
 
-Recommended order: ship the current fixes, then 1 and 2 together as 0.5, then 3 or 4
-depending on what players ask for. 5 waits for a request.
+0.5 shipped card export. Local 0.6 adds asteroid browsing. Base-game support, canvas labels
+and survey radius remain candidates. Compatibility and reversible previews take priority.
 
 ## Map export as collectible cards (design approved 2026-11-13)
 
@@ -90,5 +92,4 @@ from the game's own material, and a set sheet for the cluster.
 
 The user asked for candidate 4 done elegantly with sharing in mind. It shipped as Shift + F9
 on the game's own timelapse capture; [architecture](architecture.md#map-export) owns the
-mechanism. Next steps that build on it: a control in a preview bar beside the shortcut, and
-asteroid flip-through (2), which turns exporting every asteroid of a seed into a few presses.
+mechanism. The preview bar in 0.6 follows the collection order and returns to the starting view.

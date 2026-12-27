@@ -16,11 +16,7 @@ internal static class RevealInput
             !Grid.IsInitialized() || camera == null || camera.activeFadeRoutine != null)
             return false;
 
-        if (KScreenManager.Instance != null)
-        {
-            foreach (KScreen screen in ScreensRef(KScreenManager.Instance))
-                if (screen != null && screen.IsScreenActive() && screen.IsModal()) return false;
-        }
+        if (HasModal()) return false;
 
         GameObject? selected = UnityEngine.EventSystems.EventSystem.current?.currentSelectedGameObject;
         if (selected == null)
@@ -29,12 +25,27 @@ internal static class RevealInput
         }
 
         return selected.GetComponentInParent<KInputTextField>() == null &&
+            selected.GetComponentInParent<UnityEngine.UI.InputField>() == null &&
             selected.GetComponentInParent<TMPro.TMP_InputField>() == null;
+    }
+
+    internal static bool HasModal()
+    {
+        if (KScreenManager.Instance == null) return false;
+        foreach (KScreen screen in ScreensRef(KScreenManager.Instance))
+            if (screen != null && screen.IsScreenActive() && screen.IsModal()) return true;
+        return false;
+    }
+
+    internal static int BrowseDirection()
+    {
+        if (!ModifierDown(RevealModifier.Shift)) return 0;
+        return Input.GetKeyDown(KeyCode.LeftBracket) ? -1 : Input.GetKeyDown(KeyCode.RightBracket) ? 1 : 0;
     }
 
     internal static bool HotkeyPressed(RevealModifier modifier, RevealFunctionKey functionKey)
     {
-        return ModifierDown(modifier) && Input.GetKeyDown(ToKeyCode(functionKey));
+        return Input.GetKeyDown(ToKeyCode(functionKey)) && ModifierDown(modifier);
     }
 
     internal static string FormatHotkey(RevealModifier modifier, RevealFunctionKey functionKey)

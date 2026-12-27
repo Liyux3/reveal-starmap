@@ -1,14 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using TMPro;
 using UnityEngine;
 
 namespace RevealStarMap.Runtime.Cards;
 
 // Draws one collectible card at twice its size and halves it, following design/cards/mock6.py.
-internal static class CardComposer
+internal sealed class CardComposer
 {
+    private readonly CardArt artSource;
+    internal CardComposer(CardArt art) => artSource = art;
     internal const int CW = 750, CH = 1050, U = 2;
     private static readonly Color32 Ink = CardCanvas.Rgba(23, 22, 28), Cream = CardCanvas.Rgba(244, 236, 214),
         Gold = CardCanvas.Rgba(240, 196, 92), Body = CardCanvas.Rgba(37, 39, 51), Muted = CardCanvas.Rgba(160, 164, 176);
@@ -200,29 +201,27 @@ internal static class CardComposer
         if (art != null) c.Composite(art, Mathf.RoundToInt(cx - art.W / 2f), Mathf.RoundToInt(cy - art.H / 2f));
     }
 
-    private static TMP_FontAsset BodyFont => Localization.FontAsset;
+    private CardCanvas Label(string text, float px, Color32 colour) =>
+        CardArt.Tint(artSource.Text(text, px * U), colour);
 
-    private static CardCanvas Label(string text, float px, Color32 colour, TMP_FontAsset? font = null) =>
-        CardArt.Tint(CardArt.Text(text, font ?? BodyFont, px * U), colour);
-
-    private static void Text(CardCanvas c, string text, float x, float y, float px, Color32 colour, bool right = false, bool centre = false)
+    private void Text(CardCanvas c, string text, float x, float y, float px, Color32 colour, bool right = false, bool centre = false)
     {
         CardCanvas t = Label(text, px, colour);
         float ox = right ? S(x) - t.W : centre ? S(x) - t.W / 2f : S(x);
         c.Composite(t, Mathf.RoundToInt(ox), Mathf.RoundToInt(S(y)));
     }
 
-    internal static CardCanvas Compose(CardData card, CardCanvas? terrain)
+    internal CardCanvas Compose(CardData card, CardCanvas? terrain)
     {
         CardFinish finish = card.Finish;
         Color32 lead = card.Biomes.Count > 0 ? BiomeColour(card.Biomes[0].Zone) : CardCanvas.Rgba(130, 130, 150);
-        int seed = card.World.id;
+        int seed = card.WorldId;
         int W = CW * U, H = CH * U;
         var c = new CardCanvas(W, H);
         List<Vector2> outer = Wobble(S(6), S(6), S(CW - 6), S(CH - 6), S(40), seed);
         List<Vector2> inner = Wobble(S(34), S(34), S(CW - 34), S(CH - 34), S(26), seed + 2, 1f);
         byte[] outerMask = c.PolygonMask(outer), innerMask = c.PolygonMask(inner), band = CardCanvas.Subtract(outerMask, innerMask);
-        int[] bandAt = CardCanvas.Indices(band), outerAt = CardCanvas.Indices(outerMask);
+        int[] bandAt = CardCanvas.Indices(band);
 
         // Frame: biome tint, or the finish's own colour, with grain.
         Color32 frame = CardCanvas.Mix(lead, CardCanvas.Rgba(60, 52, 44), 0.3f);
@@ -274,10 +273,10 @@ internal static class CardComposer
             CardCanvas t = terrain.Scaled(Mathf.RoundToInt(terrain.W * s), Mathf.RoundToInt(terrain.H * s));
             int ox = (iw - t.W) / 2;
             art.Composite(t, ox, 0);
-            float cell = t.W / (float)card.World.WorldSize.x;
+            float cell = t.W / (float)card.Size.x;
             foreach (CardGeyser g in card.Geysers)
             {
-                float gx = ox + (g.X - card.World.WorldOffset.x + 1) * cell, gy = (card.World.WorldSize.y - (g.Y - card.World.WorldOffset.y) - 1) * cell;
+                float gx = ox + (g.X - card.Offset.x + 1) * cell, gy = (card.Size.y - (g.Y - card.Offset.y) - 1) * cell;
                 if (gy > S(PanelTop - 40 - 34) || gy < S(120 - 34)) continue;
                 if (g.Prefab == "GeyserGeneric")
                 {
@@ -286,7 +285,7 @@ internal static class CardComposer
                     Put(art, Label("?", 16, Ink), gx, gy);
                     continue;
                 }
-                CardCanvas? icon = CardArt.Fit(CardArt.Prefab(g.Prefab), (int)S(44));
+                CardCanvas? icon = CardArt.Fit(artSource.Prefab(g.Prefab), (int)S(44));
                 if (icon == null) continue;
                 Put(art, CardArt.Rim(CardArt.Tint(icon, Cream), (int)S(2.5f), Cream), gx, gy);
                 Put(art, icon, gx, gy);
@@ -318,7 +317,7 @@ internal static class CardComposer
         // Title plate, planet badge and size.
         Inked(c, Wobble(S(118), S(40), S(CW - 40), S(122), S(18), seed + 3), CardCanvas.Rgba(24, 26, 36, 215), 4);
         bool latin = card.Name.All(ch => ch < 128);
-        CardCanvas title = CardArt.Text(card.Name.ToUpperInvariant(), latin ? CardArt.Font("GRAYSTROKE REGULAR SDF") : BodyFont, S(50));
+        CardCanvas title = artSource.Text(card.Name.ToUpperInvariant(), S(50), latin);
         title = finish switch
         {
             CardFinish.Gilded or CardFinish.Aurora or CardFinish.Golden => CardArt.Tint(title, CardCanvas.Rgba(246, 214, 128), CardCanvas.Rgba(206, 144, 58)),
@@ -329,14 +328,13 @@ internal static class CardComposer
         title = CardArt.Rim(title, (int)S(3), Ink);
         if (title.W > S(CW - 340)) title = title.Scaled((int)S(CW - 340), Mathf.RoundToInt(title.H * S(CW - 340) / title.W));
         c.Composite(title, (int)S(184), Mathf.RoundToInt(S(81) - title.H / 2f));
-        Text(c, $"{card.World.WorldSize.x}×{card.World.WorldSize.y}", CW - 62, 68, 22, Cream, right: true);
+        Text(c, $"{card.Size.x}×{card.Size.y}", CW - 62, 68, 22, Cream, right: true);
         c.Disc(S(92), S(84), S(64), CardCanvas.Mix(lead, CardCanvas.Rgba(20, 22, 30), 0.5f));
         c.Stroke(Circle(S(92), S(84), S(64)), S(5), Ink, true);
-        Put(c, CardArt.Fit(CardArt.WorldSprite(card.World), (int)S(112)), S(92), S(84));
+        Put(c, CardArt.Fit(artSource.WorldSprite(card.WorldId), (int)S(112)), S(92), S(84));
 
         // Facts: kind and rarity, geyser tiles, flavor, collector line.
-        string kind = card.Start ? RevealText.Get("card.start") : card.Traits.Length > 0 ? string.Join(" · ", card.Traits.Take(2)) : RevealText.Get("card.asteroid");
-        Text(c, kind, 52, PanelTop + 8, 24, Cream);
+        Text(c, card.Kind, 52, PanelTop + 8, 24, Cream);
         RarityMarks(c, card, CW - 54, PanelTop + 22);
         c.Stroke(new List<Vector2> { new Vector2(S(50), S(PanelTop + 50)), new Vector2(S(CW - 50), S(PanelTop + 50)) }, S(2), CardCanvas.Mix(lead, Cream, 0.4f));
         List<CardGeyser> tiles = card.Tiles();
@@ -346,7 +344,7 @@ internal static class CardComposer
             CardGeyser g = tiles[i];
             float x = 50 + i * (tw + 12);
             Inked(c, Wobble(S(x), S(ty), S(x + tw), S(ty + tw), S(14), seed * 10 + i), CardCanvas.Rgba(40, 43, 56, 235), 3);
-            CardCanvas? icon = CardArt.Fit(CardArt.Prefab(g.Prefab == "GeyserGeneric" ? "GeyserGeneric_steam" : g.Prefab), (int)S(tw - 18));
+            CardCanvas? icon = CardArt.Fit(artSource.Prefab(g.Prefab == "GeyserGeneric" ? "GeyserGeneric_steam" : g.Prefab), (int)S(tw - 18));
             if (icon != null && g.Prefab == "GeyserGeneric") icon = CardArt.Tint(icon, CardCanvas.Rgba(112, 117, 130));
             Put(c, icon, S(x + tw / 2), S(ty + tw / 2));
             if (g.Count > 1)
@@ -359,14 +357,14 @@ internal static class CardComposer
             Text(c, output, x + tw / 2, ty + tw + 6, 17, g.GramsPerSecond.HasValue ? Cream : Muted, centre: true);
         }
         float yText = ty + tw + 40;
-        if (tiles.Count > 6) { Text(c, RevealText.Format("card.more", tiles.Count - 6), 52, yText, 17, Muted); yText += 28; }
+        if (tiles.Count > 6) { Text(c, card.More, 52, yText, 17, Muted); yText += 28; }
         if (!string.IsNullOrEmpty(card.Description) && yText < 960)
         {
             CardCanvas flavor = Label(card.Description, 19, CardCanvas.Rgba(196, 190, 174));
             if (flavor.W > S(CW - 110)) flavor = flavor.Scaled((int)S(CW - 110), Mathf.RoundToInt(flavor.H * S(CW - 110) / flavor.W));
             c.Composite(flavor, (int)S(52), (int)S(Mathf.Max(yText, 926)));
         }
-        Text(c, $"{card.SetCode}  ·  {Number(card)}", 52, 984, 17, Muted);
+        Text(c, $"{card.SetCode}    {Number(card)}", 52, 984, 17, Muted);
         Text(c, card.Seed, CW - 52, 987, 14, CardCanvas.Rgba(130, 134, 146), right: true);
         Text(c, $"No. {card.Serial:0000}", CW - 50, 958, 15, CardCanvas.Rgba(200, 194, 176), right: true);
 
@@ -378,10 +376,11 @@ internal static class CardComposer
 
     internal static string Number(CardData card)
     {
+        if (card.Index == 0) return string.Empty;
         string label = card.Finish switch
         {
             CardFinish.Plain => "COMMON", CardFinish.Holo => "RARE", CardFinish.Gilded => "ULTRA RARE", CardFinish.Aurora => "SECRET",
-            CardFinish.Golden => "GOLD SECRET", CardFinish.Shadow => "SHADOW SECRET", CardFinish.Misprint => "MISPRINT", _ => "UNCOMMON"
+            CardFinish.Golden => "GOLD SECRET", CardFinish.Shadow => "SHADOW SECRET", CardFinish.Misprint => "MISPRINT", _ => card.Tier.ToUpperInvariant()
         };
         int number = CardData.IsHidden(card.Finish) ? card.SetSize + card.HiddenRank : card.Index;
         return $"{number:00}/{card.SetSize:00}  {label}";
@@ -408,6 +407,7 @@ internal static class CardComposer
 
     private static void WholeCard(CardCanvas c, CardFinish finish)
     {
+        if (finish != CardFinish.Golden && finish != CardFinish.Shadow && finish != CardFinish.Misprint) return;
         for (int i = 0; i < c.P.Length; i++)
         {
             Color32 p = c.P[i];
@@ -433,9 +433,9 @@ internal static class CardComposer
             }
     }
 
-    private static void InkStamp(CardCanvas c, string text, float cx, float cy, Color32 colour, float angle, int seed, float size, bool paper = false)
+    private void InkStamp(CardCanvas c, string text, float cx, float cy, Color32 colour, float angle, int seed, float size, bool paper = false)
     {
-        CardCanvas t = CardArt.Tint(CardArt.Text(text, BodyFont, size), colour);
+        CardCanvas t = CardArt.Tint(artSource.Text(text, size), colour);
         int pad = 18;
         var s = new CardCanvas(t.W + 2 * pad, t.H + 2 * pad);
         if (paper) for (int i = 0; i < s.P.Length; i++) s.P[i] = CardCanvas.Rgba(240, 232, 206);
@@ -459,7 +459,7 @@ internal static class CardComposer
         c.Composite(r, Mathf.RoundToInt(cx - side / 2f), Mathf.RoundToInt(cy - side / 2f), null, 0.92f);
     }
 
-    private static void WaxSeal(CardCanvas c, float cx, float cy, float r, int seed)
+    private void WaxSeal(CardCanvas c, float cx, float cy, float r, int seed)
     {
         var rnd = new System.Random(seed);
         var pts = new List<Vector2>();
@@ -472,28 +472,28 @@ internal static class CardComposer
         c.FillPolygon(pts, CardCanvas.Rgba(150, 26, 34));
         c.Disc(cx, cy, r * 0.72f, CardCanvas.Rgba(122, 18, 26));
         c.Stroke(Circle(cx, cy, r * 0.72f), 3, CardCanvas.Rgba(186, 60, 64), true);
-        CardCanvas? pod = CardArt.Fit(CardArt.Prefab("Headquarters"), (int)(r * 1.1f));
+        CardCanvas? pod = CardArt.Fit(artSource.Prefab("Headquarters"), (int)(r * 1.1f));
         if (pod != null) Put(c, CardArt.Tint(pod, CardCanvas.Rgba(90, 10, 18, 200)), cx, cy);
         c.Disc(cx - r * 0.3f, cy - r * 0.5f, r * 0.28f, CardCanvas.Rgba(255, 210, 200, 50));
     }
 
-    private static void Stamps(CardCanvas c, CardData card, CardFinish finish)
+    private void Stamps(CardCanvas c, CardData card, CardFinish finish)
     {
         float tilt = finish == CardFinish.Misprint ? 172f : -9f;
-        if (card.Revealed) InkStamp(c, "REVEALED", CW - 200, 590, CardCanvas.Rgba(196, 36, 44), tilt, card.World.id, 38);
-        else InkStamp(c, "SURVEYED", CW - 200, 590, CardCanvas.Rgba(40, 80, 170), tilt, card.World.id, 38);
-        if (card.Start) WaxSeal(c, CW - 96, 196, 48, card.World.id);
-        if (card.Traits.Any(t => t.IndexOf("Satellite", StringComparison.OrdinalIgnoreCase) >= 0))
-            InkStamp(c, "CLASSIFIED", 200, 220, CardCanvas.Rgba(34, 30, 36), 7, card.World.id + 5, 32, paper: true);
+        if (card.Revealed) InkStamp(c, "REVEALED", CW - 200, 590, CardCanvas.Rgba(196, 36, 44), tilt, card.WorldId, 38);
+        else InkStamp(c, "SURVEYED", CW - 200, 590, CardCanvas.Rgba(40, 80, 170), tilt, card.WorldId, 38);
+        if (card.Start) WaxSeal(c, CW - 96, 196, 48, card.WorldId);
+        if (card.Classified)
+            InkStamp(c, "CLASSIFIED", 200, 220, CardCanvas.Rgba(34, 30, 36), 7, card.WorldId + 5, 32, paper: true);
         if (card.Cycle <= 1)
         {
             c.Disc(CW - 92, 600, 26, CardCanvas.Rgba(24, 22, 28, 230));
             c.Stroke(Circle(CW - 92, 600, 26), 3, CardCanvas.Rgba(240, 236, 220), true);
-            Put(c, CardArt.Tint(CardArt.Text("1st", BodyFont, 16), CardCanvas.Rgba(240, 236, 220)), CW - 92, 600);
+            Put(c, CardArt.Tint(artSource.Text("1st", 16), CardCanvas.Rgba(240, 236, 220)), CW - 92, 600);
         }
-        if (card.Cycle >= 1000) InkStamp(c, "VETERAN", 180, 600, CardCanvas.Rgba(70, 60, 40), 12, card.World.id + 7, 30);
+        if (card.Cycle >= 1000) InkStamp(c, "VETERAN", 180, 600, CardCanvas.Rgba(70, 60, 40), 12, card.WorldId + 7, 30);
         string digits = new string(card.Seed.Where(char.IsDigit).ToArray());
         if (System.Text.RegularExpressions.Regex.IsMatch(digits, @"(\d)\1\1"))
-            InkStamp(c, "LUCKY SEED", 190, 980, CardCanvas.Rgba(40, 140, 70), -4, card.World.id + 11, 22);
+            InkStamp(c, "LUCKY SEED", 190, 980, CardCanvas.Rgba(40, 140, 70), -4, card.WorldId + 11, 22);
     }
 }

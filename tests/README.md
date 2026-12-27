@@ -4,8 +4,14 @@
 legacy coordinate migration, language fallback, typed options and archive identity.
 It also verifies the root-level legacy Workshop ZIP separately from the Local-install
 archive. Check Steam's actual installed artifact is a regular ZIP file, then compare
-every member against the qualified package; a modern directory download does not meet
-ONI's installation contract.
+every member against the qualified package. U59 requires a regular file. Both U59 and
+U60 try to create a file for every archive record. The verifier calls the actual game
+copier and resolves the fog hook against the installed game. Set `ONI_COMPAT_MANAGED_PATH`
+to a second version's Managed directory to exercise both in separate assembly contexts.
+When available, the local U59 reference in artifacts/contracts/U59 is automatically
+used by check.sh alongside the installed game. The checks cover zone-painter call
+shape, navigation fields, starmap scopes, fog hooks and extraction. A Steam download
+receipt alone cannot prove installation.
 
 `LiveProbe.cs`, `build-live-probe.sh` and `live-command.sh` are a local ONI test driver,
 excluded from the managed verifier and production build. Their default evidence root is the ignored
@@ -19,6 +25,22 @@ mods.json, kplayerprefs, unlocks, this mod's config and Unity's preferences, ins
 root and launches ONI windowed. Drive it with `live-command.sh` and end with `quit`; when
 ONI exits, or after MINUTES (default 30) with a graceful quit, everything is restored and
 the lock released. Never launch or quit ONI while another project holds the lock.
+For an optional coexistence run set LIVE_PEERS to the space-separated subscribed IDs:
+1717463209 (Bigger Camera Zoom Out), 3442937887 (Starmap Shenanigans) and 3834424400
+(Infinite Galaxy). Their config directories are included in the profile restore check.
+For a Chinese walkthrough, set LIVE_TUTORIAL=zh on native-session.py. After the profile
+snapshot it temporarily selects Klei Chinese, 1920x1080, 100% UI scale and the default
+mod bindings. Use the neutral galaxy.sav only for public footage.
+
+For a continuous take, start from the paused neutral home view, dismiss load notices,
+then send `{"action":"tour","name":"cruise"}` once. The driver checks the test path,
+resumes simulation, uses Unity's 30 fps capture clock and records 1,053 frames. It
+directs the camera, activates native map focus and clicks the preview controls. These
+camera moves are for filming only. Check footage/cruise/times.txt and cues.txt before
+quitting. Reject missing frames or a stationary simulation clock. The driver restores
+the original playback settings. Allocate space for 1080p JPEG frames or stream them
+in numeric order as they arrive.
+
 Keep campaign inputs as copies under the evidence root. Load/save commands only accept
 save basenames there. Use LoadingOverlay.Load for native reloads, then wait for IsLoading
 to clear before recording a snapshot. The driver pauses newly loaded campaigns.
@@ -35,8 +57,8 @@ whether it used a real rocket or a temporary selector fixture; neither implies l
 The driver sets runInBackground only in the test process. Quit normally, remove both test
 mods from Local, restore the backed-up config and enabled mod set while retaining Steam's
 own downloads, and verify original campaign hashes. The resume-pointer command requires the existing original save path captured before testing.
-The test driver redirects native save writes, including autosaves, into its evidence
-root and blocks Steam achievement/stat writes for that process. Keep these guards
+The test driver redirects manual writes into its evidence root, skips autosaves before
+the game can prune other files, and blocks Steam achievement/stat writes for that process. Keep these guards
 installed before advancing a copied campaign, then remove the driver after acceptance.
 `live-command.sh` waits up to 120 seconds for a response during native loading;
 `LIVE_TEST_TIMEOUT_SECONDS` can set a different positive timeout. Reconcile a timed-out
@@ -51,6 +73,11 @@ path is inside `Driver.Root`; sibling prefixes, path traversal outside the root 
 links below the root are rejected. `flight` also rejects native instant-build mode.
 No fuel, crew, readiness, movement or debug bypass is supplied. `pause` stops an active
 test run for inspection.
+
+For an interrupted export, start a set on a neutral campaign and record `export-status`
+while capturing. Reload the neutral copy, require capturing, framing, timelapse and frozen
+to be false, then require a fresh single-card PNG. Compare native exploration and camera
+state with the baseline. A mode of None alone does not prove the exporter was released.
 
 ## Recovery driver build
 
@@ -91,9 +118,9 @@ Capture the original `activeWorld`, camera and grid hashes while paused. Use
 `camera.fading=false` and capture `mode=World`. Save to a new basename under the evidence
 root while preview is active, then reload that basename through `load`. Wait for
 `loading` to clear and the camera fade to finish. Require `mode=None`, a bounded camera
-in the loaded world, and unchanged `visible`, `spawnable`, native research points,
-debug and sandbox flags. Exact pre-preview camera restoration is tested when ending a
-preview in the same session; reloading uses the saved view and normalizes its bounds. Archive the
+in the original world and the pre-preview view within the current zoom limits. Compare
+`visible` and `spawnable` to an identical save/reload without a preview, since a native
+round trip can change both hashes. Check research, visits, debug and sandbox flags. Archive the
 pre-preview, active-preview and post-reload responses. Resolve asynchronous transitions
 between commands; `batch` operates within one frame.
 

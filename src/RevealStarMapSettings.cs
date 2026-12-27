@@ -124,6 +124,10 @@ internal static class RevealStarMapSettingsManager
         (current.ExportModifier == current.Modifier && current.ExportFunctionKey == current.FunctionKey) ||
         (current.ExportModifier == current.CanvasModifier && current.ExportFunctionKey == current.CanvasFunctionKey);
 
+    // A shared preview/export key must never become an accidental irreversible action.
+    internal static bool SurveyHotkeyConflict => current.StarMapAction == StarMapAction.PermanentSurvey &&
+        (HotkeysConflict || (current.ExportModifier == current.Modifier && current.ExportFunctionKey == current.FunctionKey));
+
     internal static void Apply(RevealStarMapSettings settings)
     {
         settings.Normalize();

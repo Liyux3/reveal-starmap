@@ -45,7 +45,7 @@ using (var archive = ZipFile.OpenRead(Path.Combine(repo, "dist", "RevealStarMap-
     string package = Path.Combine(repo, "dist", "liyux.RevealStarMap");
     string[] contents = Directory.GetFiles(package, "*", SearchOption.AllDirectories)
         .Select(p => "liyux.RevealStarMap/" + Path.GetRelativePath(package, p).Replace('\\', '/')).OrderBy(p => p).ToArray();
-    var entries = archive.Entries.Where(e => !e.FullName.EndsWith('/')).OrderBy(e => e.FullName).ToArray();
+    var entries = archive.Entries.OrderBy(e => e.FullName).ToArray();
     Check(entries.Select(e => e.FullName).SequenceEqual(contents) && entries.All(e =>
     {
         using var stream = e.Open();
@@ -60,7 +60,9 @@ using (var archive = ZipFile.OpenRead(Path.Combine(repo, "dist", "RevealStarMap-
 using (var archive = ZipFile.OpenRead(Path.Combine(repo, "dist", "RevealStarMap-" + version + "-workshop.zip")))
 {
     string package = Path.Combine(repo, "dist", "liyux.RevealStarMap");
-    var entries = archive.Entries.Where(e => !e.FullName.EndsWith('/')).ToArray();
+    var entries = archive.Entries.ToArray();
+    Check(entries.All(e => !e.FullName.EndsWith('/') && !e.FullName.EndsWith('\\')),
+        "Workshop ZIP contains only files: ONI calls File.Create even for directory records");
     Check(archive.GetEntry("mod.yaml") != null && archive.GetEntry("mod_info.yaml") != null &&
         archive.GetEntry("RevealStarMap.dll") != null,
         "Workshop payload exposes the files required by ONI at the ZIP root");
@@ -72,6 +74,96 @@ using (var archive = ZipFile.OpenRead(Path.Combine(repo, "dist", "RevealStarMap-
         return SHA256.HashData(stream).SequenceEqual(SHA256.HashData(File.ReadAllBytes(Path.Combine(package, e.FullName))));
     }), "Legacy Workshop ZIP contains exactly the qualified package bytes");
 }
+
+// Exercise the installed game's real copier. The ZipFile constructor needs a Unity
+// process for streamingAssetsPath, but TryCopyTo only needs the Ionic.Zip reader.
+System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+void VerifyGameContract(string managed)
+{
+    var context = new AssemblyLoadContext("ONI " + managed, isCollectible: true);
+    context.Resolving += (ctx, name) =>
+    {
+        string path = Path.Combine(managed, name.Name + ".dll");
+        return File.Exists(path) ? ctx.LoadFromAssemblyPath(path) : null;
+    };
+    var game = context.LoadFromAssemblyPath(Path.Combine(managed, "Assembly-CSharp.dll"));
+    context.LoadFromAssemblyPath(Path.Combine(managed, "Assembly-CSharp-firstpass.dll"));
+    var ionic = context.LoadFromAssemblyPath(Path.Combine(managed, "Ionic.Zip.dll")).GetType("Ionic.Zip.ZipFile", true)!;
+    var package = context.LoadFromAssemblyPath(Path.Combine(repo, "dist", "liyux.RevealStarMap", "RevealStarMap.dll"));
+    var patch = package.GetType("RevealStarMap.Patches.PropertyTextures_FogOfWar_Patch", true)!;
+    var writer = patch.GetMethod("ResolveWriter", BindingFlags.NonPublic | BindingFlags.Static)!
+        .Invoke(null, new object[] { game.GetType("PropertyTextures", true)! });
+    var update = game.GetType("LaunchInitializer", true)!.GetMethod("UpdateNumber")!.Invoke(null, null);
+    Check(writer is MethodInfo || writer is FieldInfo, $"U{update}: terrain writer resolves to {((MemberInfo?)writer)?.MemberType}");
+    var flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+    Type GameType(string name) => game.GetType(name, throwOnError: true)!;
+    bool HasField(string owner, string fieldName, Type fieldType) =>
+        GameType(owner).GetField(fieldName, flags)?.FieldType == fieldType;
+    Check(GameType("LightBufferCompositor").GetField("material", flags)?.FieldType.FullName == "UnityEngine.Material" &&
+        GameType("LightBufferCompositor").GetMethod("OnRenderImage", flags)?.GetParameters() is {Length:2} fx &&
+        fx.All(p => p.ParameterType.FullName == "UnityEngine.RenderTexture"),
+        $"U{update}: light compositor accepts a scoped warning texture override");
+    Check(HasField("CameraController", "maxOrthographicSize", typeof(float)) &&
+        GameType("CameraController").GetMethod("ConstrainToWorld", flags, null, Type.EmptyTypes, null) != null &&
+        GameType("ClusterManager").GetMethod("SetActiveWorld", new[] { typeof(int) }) != null &&
+        GameType("UserNavigation").GetField("worldCameraPositions", flags)?.FieldType.GetGenericArguments() is {Length:2} nav &&
+        nav[1].GetField("orthoSize")?.FieldType == typeof(float) && nav[1].GetField("pos") != null,
+        $"U{update}: camera bounds and per-world navigation use supported contracts");
+    var zone = GameType("SubworldZoneRenderData").GetMethod("OnActiveWorldChanged", Type.EmptyTypes);
+    var material = package.GetType("RevealStarMap.Patches.CanvasZonePreview", true)!
+        .GetMethod("ResolveMassWriter", flags)!.Invoke(null, new object[]{GameType("PropertyTextures")}) as MethodInfo;
+    var checkCell = GameType("Grid").GetMethod("IsActiveWorld", new[]{typeof(int)});
+    foreach (var painter in new[] {zone, material})
+    {
+        var bodyBytes = painter?.GetMethodBody()?.GetILAsByteArray() ?? Array.Empty<byte>();
+        Check(checkCell != null && Enumerable.Range(0, Math.Max(0, bodyBytes.Length - 4)).Count(i =>
+            bodyBytes[i] == System.Reflection.Emit.OpCodes.Call.Value &&
+            BitConverter.ToInt32(bodyBytes, i+1) == checkCell.MetadataToken) == 1,
+            $"U{update}: {painter?.Name} has exactly one local active-world predicate");
+    }
+    Check(HasField("ClusterGridWorldSideScreen", "targetEntity", GameType("AsteroidGridEntity")) &&
+        GameType("ClusterMapScreen").GetMethod("UpdateVis", flags, null, new[] { typeof(bool) }, null) != null &&
+        GameType("ClusterMapSelectTool").GetMethod("UpdateHoveredSelectables", flags) != null &&
+        GameType("ClusterMapHex").GetMethod("TryGoTo", flags) != null,
+        $"U{update}: asteroid details, selection and UI visibility scopes are available");
+    if (writer is FieldInfo field)
+    {
+        // Supply a recording delegate with the game's actual private signature.
+        var previous = (Delegate)field.GetValue(null)!;
+        var parameters = field.FieldType.GetMethod("Invoke")!.GetParameters()
+            .Select(p => System.Linq.Expressions.Expression.Parameter(p.ParameterType)).ToArray();
+        int calls = 0;
+        System.Action<int, int, int, int> record = (x0, y0, x1, y1) =>
+        {
+            if ((x0, y0, x1, y1) == (1, 2, 3, 4)) calls++;
+        };
+        var body = System.Linq.Expressions.Expression.Invoke(System.Linq.Expressions.Expression.Constant(record), parameters.Skip(1));
+        var callback = System.Linq.Expressions.Expression.Lambda(field.FieldType, body, parameters).Compile();
+        patch.GetMethod("WrapWriter", BindingFlags.NonPublic | BindingFlags.Static)!
+            .Invoke(null, new object[] { field, Delegate.Combine(callback, callback) });
+        ((Delegate)field.GetValue(null)!).DynamicInvoke(null, 1, 2, 3, 4);
+        Check(calls == 2, $"U{update}: inactive preview forwards both existing fog callbacks and their bounds exactly once");
+        field.SetValue(null, previous);
+    }
+    string zip = Path.Combine(repo, "dist", $"RevealStarMap-{version}-workshop.zip");
+    var source = game.GetType("KMod.ZipFile", true)!;
+    object boxed = Activator.CreateInstance(source)!;
+    using var reader = (IDisposable)ionic.GetMethod("Read", new[] { typeof(string) })!.Invoke(null, new object[] { zip })!;
+    source.GetField("zipfile", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(boxed, reader);
+    string install = Directory.CreateTempSubdirectory("oni-install-").FullName;
+    try
+    {
+        bool copied = (bool)source.GetMethod("TryCopyTo")!.Invoke(boxed, new object?[] { install, null })!;
+        string folder = Path.Combine(repo, "dist", "liyux.RevealStarMap");
+        Check(copied && Directory.EnumerateFiles(folder, "*", SearchOption.AllDirectories).All(path =>
+            File.ReadAllBytes(path).SequenceEqual(File.ReadAllBytes(Path.Combine(install, Path.GetRelativePath(folder, path))))),
+            $"U{update}: KMod.ZipFile.TryCopyTo installs every packaged file byte-for-byte");
+    }
+    finally { Directory.Delete(install, true); context.Unload(); }
+}
+VerifyGameContract(gamePath);
+string? otherGame = Environment.GetEnvironmentVariable("ONI_COMPAT_MANAGED_PATH");
+if (!string.IsNullOrEmpty(otherGame)) VerifyGameContract(Path.GetFullPath(otherGame));
 
 // Legacy serialized lists store Q then R; AxialI's constructor takes R then Q.
 var stateType = mod.GetType("RevealStarMap.State.RevealSnapshotState", true)!;
@@ -93,6 +185,17 @@ StateField("gridSnapshotHeight", 65536);
 StateField("gridVisibleSnapshot", Array.Empty<byte>());
 StateField("gridSpawnableSnapshot", Array.Empty<byte>());
 Check(!StateFlag("HasGridSnapshot"), "Legacy canvas dimensions cannot overflow into an accepted empty snapshot");
+object?[] returnArgs = { null, null, null };
+bool ReturnView() => (bool)stateType.GetMethod("TryGetReturnView", BindingFlags.NonPublic | BindingFlags.Instance)!
+    .Invoke(legacyState, returnArgs)!;
+Check(!ReturnView(), "A save predating camera bookmarks cannot fabricate a view in world zero");
+StateField("returnWorld", 4);
+StateField("returnZoom", 15f);
+StateField("returnX", float.NaN);
+Check(!ReturnView(), "A non-finite camera bookmark is ignored on load");
+StateField("returnX", 140f);
+Check(ReturnView() && (int)returnArgs[0]! == 4 && (float)returnArgs[2]! == 15f,
+    "A valid preview bookmark retains the original world and displayed zoom");
 
 var survey = mod.GetType("RevealStarMap.Runtime.StarMapSurvey", true)!;
 var prepare = survey.GetMethod("Prepare", BindingFlags.NonPublic | BindingFlags.Static)!;
@@ -196,6 +299,20 @@ Check(!globalJson.Contains("SurveyConfirmation") && !globalJson.Contains("ShowNo
 var upgraded = JsonConvert.DeserializeObject<RevealStarMapSettings>("{\"Modifier\":1,\"FunctionKey\":9}")!;
 var apply = manager.GetMethod("Apply", BindingFlags.NonPublic | BindingFlags.Static)!;
 var exportConflict = manager.GetProperty("ExportHotkeyConflict", BindingFlags.NonPublic | BindingFlags.Static)!;
+var surveyConflict = manager.GetProperty("SurveyHotkeyConflict", BindingFlags.NonPublic | BindingFlags.Static)!;
+var permanent = new RevealStarMapSettings { StarMapAction = StarMapAction.PermanentSurvey, FunctionKey = RevealFunctionKey.F9 };
+permanent.OnOptionsChanged();
+Check((bool)surveyConflict.GetValue(null)!, "A shared export shortcut fails closed for irreversible survey");
+permanent.FunctionKey = RevealFunctionKey.F8;
+Check((bool)surveyConflict.GetValue(null)!, "A shared canvas shortcut cannot commit permanent survey");
+permanent.Modifier = RevealModifier.Command;
+Check(!(bool)surveyConflict.GetValue(null)!, "Different modifiers preserve deliberate permanent survey");
+var isDebug = mod.GetType("RevealStarMap.Runtime.RevealStarMapController", true)!
+    .GetMethod("FrontierKey", BindingFlags.Static | BindingFlags.NonPublic)!;
+bool Reserved(RevealModifier modifier, RevealFunctionKey key) => (bool)isDebug.Invoke(null, new object[] { modifier, key })!;
+Check(Reserved(RevealModifier.Shift, RevealFunctionKey.F5) && Reserved(RevealModifier.Shift, RevealFunctionKey.F9)
+    && !Reserved(RevealModifier.Shift, RevealFunctionKey.F10) && !Reserved(RevealModifier.Command, RevealFunctionKey.F8),
+    "Infinite Galaxy debug bindings leave remapped and unrelated shortcuts available");
 apply.Invoke(null, new object[] { upgraded });
 bool pausedOnClash = (bool)exportConflict.GetValue(null)!;
 apply.Invoke(null, new object[] { new RevealStarMapSettings() });
@@ -206,7 +323,52 @@ int Ppc(int w, int h, int max) => (int)exportType.GetMethod("PixelsPerCell", Bin
 Check(Ppc(240, 380, 16384) == 6 && Ppc(64, 96, 16384) == 16 && Ppc(4000, 3000, 8192) == 1 && Ppc(1000, 400, 2048) == 2,
     "Card terrain renders whole cells near a 2400 px long side within the texture limit");
 var cardData = mod.GetType("RevealStarMap.Runtime.Cards.CardData", true)!;
+var artType = mod.GetType("RevealStarMap.Runtime.Cards.CardArt", true)!;
+using (var art = (IDisposable)Activator.CreateInstance(artType, true)!)
+{
+    var request = artType.GetMethod("Prefab", BindingFlags.NonPublic | BindingFlags.Instance)!;
+    var queue = artType.GetField("queue", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(art)!;
+    bool Canceled()
+    {
+        try { request.Invoke(art, new object[] { "Headquarters" }); return false; }
+        catch (TargetInvocationException e) when (e.InnerException is OperationCanceledException) { return true; }
+    }
+    var waiting = Task.Run(Canceled);
+    bool queued = SpinWait.SpinUntil(() => { lock (queue) return ((System.Collections.ICollection)queue).Count > 0; }, 5000);
+    art.Dispose();
+    Check(queued && waiting.Wait(5000) && waiting.Result && Canceled(),
+        "Closing an export cancels queued and late sprite requests without another Unity frame");
+}
+var geyserType = mod.GetType("RevealStarMap.Runtime.Cards.CardGeyser", true)!;
+var card = Activator.CreateInstance(cardData, true)!;
+const BindingFlags instanceFields = BindingFlags.NonPublic | BindingFlags.Instance;
+var geysers = (System.Collections.IList)cardData.GetField("Geysers", instanceFields)!.GetValue(card)!;
+var rate = geyserType.GetField("GramsPerSecond", instanceFields)!;
+void AddGeyser(float? amount)
+{
+    var geyser = Activator.CreateInstance(geyserType, true)!;
+    geyserType.GetField("Prefab", instanceFields)!.SetValue(geyser, "GeyserGeneric_steam");
+    rate.SetValue(geyser, amount);
+    geysers.Add(geyser);
+}
+object Tile() => ((System.Collections.IList)cardData.GetMethod("Tiles", instanceFields)!.Invoke(card, null)!)[0]!;
+AddGeyser(100);
+AddGeyser(40);
+Check((float?)rate.GetValue(Tile()) == 140, "A repeated geyser type shows its combined researched rate");
+AddGeyser(null);
+Check(rate.GetValue(Tile()) == null, "A partly studied group does not show a misleading total");
 uint Hash(string seed, string world) => (uint)cardData.GetMethod("HashOf", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] { seed, world })!;
+uint Identity(string? name, int id) => (uint)cardData.GetMethod("Identity", BindingFlags.NonPublic | BindingFlags.Static)!
+    .Invoke(null, new object?[] { "cluster", name, id })!;
+Check(Identity("Chillora", 2) == Hash("cluster", "Chillora") && Identity("Chillora", 2) == Identity("Chillora", 12) &&
+    Identity(null, 2) != Identity(null, 3), "Generated asteroid identities preserve earlier editions; unnamed worlds are distinct");
+var canvasType = mod.GetType("RevealStarMap.Runtime.Cards.CardCanvas", true)!;
+var pixels = Enumerable.Range(1, 6).Select(n => new UnityEngine.Color32((byte)n,0,0,255)).ToArray();
+var canvas = Activator.CreateInstance(canvasType, BindingFlags.Instance | BindingFlags.NonPublic, null,
+    new object[]{2,3,pixels}, null)!;
+canvasType.GetMethod("FlipRows", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(canvas, null);
+Check(pixels.Select(p => (int)p.r).SequenceEqual(new[]{5,6,3,4,1,2}),
+    "A bottom-up GPU readback preserves the center scanline and left-right orientation");
 string SetCode(string seed) => (string)cardData.GetMethod("SetCodeOf", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] { seed })!;
 Check(Hash("V-SNDST-C-20261025-0-0-CKZRH4Y1", "Chillora") % 16 == 0 && Hash("V-SNDST-C-20261025-0-0-CKZRH4Y1", "Earthona") % 16 == 6 &&
     SetCode("V-SNDST-C-20261025-0-0-CKZRH4Y1") == "SNDST-C",
@@ -214,6 +376,16 @@ Check(Hash("V-SNDST-C-20261025-0-0-CKZRH4Y1", "Chillora") % 16 == 0 && Hash("V-S
 var fileName = (string)exportType.GetMethod("FileName", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] {
     "Fe/Colony", "Terra:", 12, new Func<string, bool>(n => n == "Fe Colony - Terra - Cycle 12.png") })!;
 Check(fileName == "Fe Colony - Terra - Cycle 12 (2).png", "Export file names are readable, safe and never overwrite an earlier export");
+int Sheets(int count) => (int)exportType.GetMethod("SheetCount", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] { count })!;
+string Subject(string label, int page, int total) => (string)exportType.GetMethod("SetSubject", BindingFlags.NonPublic | BindingFlags.Static)!.Invoke(null, new object[] { label, page, total })!;
+Check(Sheets(0) == 0 && Sheets(1) == 1 && Sheets(16) == 1 && Sheets(17) == 2 && Sheets(120) == 8 &&
+    Subject("All worlds", 0, 1) == "All worlds" && Subject("All worlds", 2, 8) == "All worlds (3-8)",
+    "Large clusters paginate into 16-card sheets while ordinary clusters emit a single sheet");
+var skippedPatches = new List<string>();
+typeof(RevealStarMapMod).GetMethod("PatchTypes", BindingFlags.NonPublic | BindingFlags.Static)!
+    .Invoke(null, new object[] { new HarmonyLib.Harmony("reveal.verify.isolation"), new[] { typeof(BrokenPatchFixture) }, skippedPatches });
+Check(skippedPatches.Contains(nameof(BrokenPatchFixture)),
+    "Per-class Harmony patching isolates a missing native target without aborting mod load");
 
 // Exercise the game's schema migration when the unused per-save booleans disappear.
 var oldTemplate = new KSerialization.SerializationTemplate(typeof(LegacyPreferences));
@@ -300,4 +472,10 @@ class CurrentPreviewState
 {
     [KSerialization.Serialize] public int previewMode = -1;
     [KSerialization.Serialize] public int cameraSafetyVersion = -1;
+}
+
+[HarmonyLib.HarmonyPatch(typeof(string), "DefinitelyMissingNativeMethodForIsolationTest")]
+class BrokenPatchFixture
+{
+    static void Postfix() { }
 }

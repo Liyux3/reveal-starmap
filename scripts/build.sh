@@ -59,8 +59,10 @@ mkdir -p "$MERGED"
 cp "$MERGED/RevealStarMap.dll" "$ROOT_DIR/mod.yaml" "$ROOT_DIR/mod_info.yaml" \
   "$ROOT_DIR/vendor/PLib.LICENSE.txt" "$PACKAGE/"
 cp "$ROOT_DIR"/translations/*.json "$PACKAGE/translations/"
-(cd "$STAGE" && zip -qrX "RevealStarMap-$VERSION.zip" liyux.RevealStarMap)
-(cd "$PACKAGE" && zip -qrX "$STAGE/RevealStarMap-$VERSION-workshop.zip" .)
+# KMod.ZipFile.TryCopyTo calls File.Create for every entry, including directory records.
+# Keep nested file paths, but never emit a standalone translations/ entry.
+(cd "$STAGE" && zip -qrXD "RevealStarMap-$VERSION.zip" liyux.RevealStarMap)
+(cd "$PACKAGE" && zip -qrXD "$STAGE/RevealStarMap-$VERSION-workshop.zip" .)
 
 # Retain the previous generated output in the system Trash for easy rollback.
 if [[ -e "$DIST_DIR" ]]; then

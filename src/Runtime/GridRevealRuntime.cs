@@ -1,9 +1,28 @@
+using System.Collections.Generic;
+using System.Linq;
 using UnityEngine;
 
 namespace RevealStarMap.Runtime;
 
 internal static class GridRevealRuntime
 {
+    // Use the same order for browsing and the collection sheet, including ties.
+    internal static List<WorldContainer> Asteroids() =>
+        ClusterManager.Instance.WorldContainers
+            .Where(w => w != null && !w.IsModuleInterior && w.Width > 0 && w.Height > 0)
+            .OrderBy(w => !w.IsStartWorld).ThenByDescending(w => (long)w.Width * w.Height)
+            .ThenBy(w => w.id).ToList();
+
+    internal static void Browse(int direction)
+    {
+        if (MapExport.Framing || ClusterManager.Instance == null ||
+            RevealSessionCoordinator.ActiveMode != State.RevealPreviewMode.World) return;
+        var worlds = Asteroids();
+        int index = worlds.FindIndex(w => w.id == RevealSessionCoordinator.ActiveWorldId);
+        if (index < 0 || worlds.Count < 2) return;
+        RevealSessionCoordinator.ToggleWorld(worlds[(index + worlds.Count + (direction < 0 ? -1 : 1)) % worlds.Count]);
+    }
+
     internal static void TriggerCanvasHotkeyAction()
     {
         RevealSessionCoordinator.ToggleCanvas();
@@ -17,22 +36,6 @@ internal static class GridRevealRuntime
     internal static bool IsWorldRevealActive(WorldContainer world)
     {
         return world != null && RevealSessionCoordinator.IsWorldPreviewActive(world.id);
-    }
-
-    internal static void FocusWorld(WorldContainer world)
-    {
-        CameraController? controller = CameraController.Instance;
-        Vector3 focus = new Vector3(
-            world.WorldOffset.x + world.Width / 2f,
-            world.WorldOffset.y + world.Height / 2f,
-            -100f);
-        float zoom = ComputeOrthoSize(world.Width, world.Height);
-
-        ManagementMenu.Instance?.CloseAll();
-        // Match the stock Oversee Planetoid action: switch synchronously, then frame it.
-        // No delayed star-wipe callback can outlive an ended or superseded preview.
-        RevealSessionCoordinator.SwitchActiveWorld(world.id);
-        controller?.SnapTo(focus, zoom);
     }
 
     internal static float ComputeOrthoSize(int width, int height)

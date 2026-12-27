@@ -24,16 +24,19 @@ public sealed class ProbeMod : KMod.UserMod2
     [HarmonyPatch(typeof(SaveLoader), nameof(SaveLoader.Save), new[] { typeof(string), typeof(bool), typeof(bool) })]
     public static class IsolateSaveWrites
     {
-        public static void Prefix([HarmonyArgument(0)] ref string filename)
+        public static bool Prefix([HarmonyArgument(0)] ref string filename, [HarmonyArgument(1)] bool isAutoSave)
         {
+            // SaveLoader prunes older saves before writing an autosave, independently
+            // of the output filename. Never run that path in a validation profile.
+            if (isAutoSave) return false;
             string root = Path.GetFullPath(Driver.Root).TrimEnd(Path.DirectorySeparatorChar)
                 + Path.DirectorySeparatorChar;
-            if (Path.GetFullPath(filename).StartsWith(root, StringComparison.Ordinal)) return;
-            // Includes native autosaves while a copied campaign's simulation advances.
+            if (Path.GetFullPath(filename).StartsWith(root, StringComparison.Ordinal)) return true;
             string folder = Path.Combine(Driver.Root, "auto_save");
             Directory.CreateDirectory(folder);
             filename = Path.Combine(folder, Path.GetFileName(filename));
             Debug.Log("[Reveal Live Test] Redirected a save to " + filename);
+            return true;
         }
     }
 
@@ -343,12 +346,40 @@ public sealed class Driver : MonoBehaviour
                 var exported = ClusterManager.Instance.activeWorld;
                 return new { activeWorld = exported.id, name = exported.GetProperName(),
                     visibleCells = Enumerable.Range(0, Grid.CellCount).Count(c => Grid.WorldIdx[c] == exported.id && Grid.Visible[c] > 0) };
+            case "export-status":
+                var exporter = typeof(RevealStarMapSettings).Assembly.GetType("RevealStarMap.Runtime.MapExport", true);
+                return new { capturing = AccessTools.Property(exporter, "Capturing").GetValue(null, null),
+                    framing = AccessTools.Property(exporter, "Framing").GetValue(null, null),
+                    timelapse = DebugHandler.TimelapseMode, frozen = CameraController.Instance.timelapseFreezeCamera?.enabled };
             case "dump":
                 // Cell and landmark data of every asteroid, for designing the information map.
                 return DumpWorlds();
             case "assets":
                 // The game's own sprites and header type, for designing an export in its visual language.
                 return ExportAssets(c["texts"]?.ToObject<string[]>() ?? new string[0]);
+            case "tour":
+                if (Path.GetFileName(RequireTestSave()) != "galaxy.sav" || !SpeedControlScreen.Instance.IsPaused ||
+                    ClusterManager.Instance.activeWorldId != 0 || ClusterMapScreen.Instance.IsScreenActive() ||
+                    ClusterManager.Instance.GetWorld(2) == null || CameraController.Instance.activeFadeRoutine != null)
+                    throw new InvalidOperationException("Start from the paused neutral galaxy home view");
+                var take = Path.GetFileName((string)c["name"]);
+                if (string.IsNullOrWhiteSpace(take) || Directory.Exists(Path.Combine(Root, "footage", take)))
+                    throw new ArgumentException("A fresh take name is required");
+                Game.Instance.StartCoroutine(Tour(take));
+                return "Playing neutral camera tour";
+            case "record":
+                // Footage at real speed for trailers: every frame, downscaled to 1080p, encoded off-thread.
+                Game.Instance.StartCoroutine(Record((string)c["name"], (float)c["seconds"]));
+                return "Recording " + (string)c["name"];
+            case "starmap-zoom":
+                // The starmap screen's own zoom (50 to 150; 75 by default), centred, for footage of the whole map.
+                var map = ClusterMapScreen.Instance;
+                float zoom = c["zoom"] == null ? 50f : (float)c["zoom"];
+                AccessTools.Field(typeof(ClusterMapScreen), "m_targetZoomScale").SetValue(map, zoom);
+                AccessTools.Field(typeof(ClusterMapScreen), "m_currentZoomScale").SetValue(map, zoom);
+                var scroll = (UnityEngine.UI.ScrollRect)AccessTools.Field(typeof(ClusterMapScreen), "mapScrollRect").GetValue(map);
+                scroll.normalizedPosition = new Vector2(0.5f, 0.5f);
+                return new { zoom };
             case "world-ui":
                 ClusterMapScreen.Instance.SelectEntity(ClusterManager.Instance.GetWorld((int)c["world"]).GetComponent<ClusterGridEntity>());
                 return "World side screen targeted";
@@ -449,6 +480,219 @@ public sealed class Driver : MonoBehaviour
         UnityEngine.Object.DestroyImmediate(holder);
         File.WriteAllText(Path.Combine(root, "assets.json"), JsonConvert.SerializeObject(new { saved, fonts, faces = faces.Select(f => f.name), texts }, Formatting.Indented));
         return new { sprites = saved.Count, fonts = fonts.Length, faces = faces.Select(f => f.name) };
+    }
+
+    // Direct a single shot on the project-owned neutral galaxy. Playback and
+    // capture share the game's frame clock; no commands are timed by shell sleeps.
+    private static IEnumerator Tour(string name)
+    {
+        var camera = CameraController.Instance;
+        var clock = SpeedControlScreen.Instance;
+        var map = ClusterMapScreen.Instance;
+        var world = ClusterManager.Instance.GetWorld(2).GetComponent<ClusterGridEntity>();
+        var scroll = (UnityEngine.UI.ScrollRect)AccessTools.Field(typeof(ClusterMapScreen), "mapScrollRect").GetValue(map);
+        var zoomTarget = AccessTools.FieldRefAccess<ClusterMapScreen, float>("m_targetZoomScale");
+        var zoomNow = AccessTools.FieldRefAccess<ClusterMapScreen, float>("m_currentZoomScale");
+        var home = camera.transform.position;
+        int speed = clock.GetSpeed();
+        float priorStep = Time.captureDeltaTime;
+        // A paused save can have its own pause plus the driver's. Preserve the
+        // exact count and never resume through an open modal or a loading screen.
+        int pauseDepth = Traverse.Create(clock).Field("pauseCount").GetValue<int>();
+        var cues = new List<string>();
+        int phase = 0;
+        Vector3 from = home, to = home;
+        float size = 0, targetSize = 0;
+        float Ease(float t) => Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(t));
+        void Move(Vector3 a, float z, Vector3 b, float w, float progress)
+        {
+            float u = Ease(progress);
+            float zoom = z * Mathf.Pow(w / z, u);
+            // Keep the subject in frame as its apparent scale changes.
+            float f = Mathf.Abs(z-w) < .001f ? u : (zoom-z)/(w-z);
+            camera.SnapTo(Vector3.Lerp(a, b, f), zoom);
+        }
+        void Click(string button)
+        {
+            var b = UnityEngine.Object.FindObjectsByType<KButton>(FindObjectsSortMode.None)
+                .Single(k => k.name == button && k.isInteractable && k.gameObject.activeInHierarchy);
+            b.SignalClick(KKeyCode.Mouse0);
+        }
+        void Cue(float seconds, string label)
+        {
+            cues.Add($"{seconds:F3} {label} world={ClusterManager.Instance.activeWorldId} sim={GameClock.Instance.GetTime():F2}");
+            phase++;
+        }
+        var begin = home + new Vector3(-4f, -1f);
+        try
+        {
+            clock.SetSpeed(0);
+            if (KScreenManager.Instance != null &&
+                Traverse.Create(KScreenManager.Instance).Field("screenStack").GetValue<List<KScreen>>()
+                    .Any(s => s != null && s.IsScreenActive() && s.IsModal()))
+                throw new InvalidOperationException("Dismiss dialogs before filming");
+            for (int i = 0; i < pauseDepth; i++) clock.Unpause(false);
+            float simStart = GameClock.Instance.GetTime();
+            float deadline = Time.realtimeSinceStartup + 8f;
+            while (GameClock.Instance.GetTime() <= simStart && Time.realtimeSinceStartup < deadline)
+                yield return null;
+            if (GameClock.Instance.GetTime() <= simStart)
+                throw new InvalidOperationException("The simulation did not advance before the shot");
+            camera.SnapTo(begin, 7f);
+            yield return new WaitForEndOfFrame();
+            yield return new WaitForEndOfFrame();
+            void Direct(float t)
+            {
+                if (phase == 0) Cue(t, "colony");
+                if (t < 3.6f)
+                    Move(begin, 7f, home, 13.5f, t / 3.6f);
+                if (phase == 1 && t >= 3.6f)
+                {
+                    ManagementMenu.Instance.ToggleClusterMap();
+                    Cue(t, "open");
+                }
+                if (phase >= 2 && phase <= 5 && t < 10.8f)
+                {
+                    float u = Ease((t-3.6f)/5.8f);
+                    float z = Mathf.Lerp(99f, 50f, u);
+                    zoomNow(map) = zoomTarget(map) = z;
+                    scroll.content.localScale = new Vector3(z,z,1);
+                    scroll.velocity = Vector2.zero;
+                    scroll.normalizedPosition = Vector2.Lerp(new Vector2(.48f,.53f),new Vector2(.50f,.50f),u);
+                }
+                if (phase == 2 && t >= 5.55f)
+                {
+                    Call("RevealStarMapRuntime", "TriggerStarmapHotkeyAction");
+                    Cue(t, "reveal");
+                }
+                if (phase == 3 && t >= 8.75f)
+                {
+                    Call("RevealStarMapRuntime", "TriggerStarmapHotkeyAction");
+                    Cue(t, "restore");
+                }
+                if (phase == 4 && t >= 10.15f)
+                {
+                    Call("RevealStarMapRuntime", "TriggerStarmapHotkeyAction");
+                    Cue(t, "reveal-again");
+                }
+                if (phase == 5 && t >= 10.8f)
+                {
+                    map.SetTargetFocusPosition(world.Location, 0f);
+                    Cue(t, "focus");
+                }
+                if (phase == 6 && t >= 13.4f)
+                {
+                    map.SelectEntity(world);
+                    Cue(t, "select");
+                }
+                if (phase == 7 && t >= 15f)
+                {
+                    Click("RevealStarMapWorldButton");
+                    from = camera.transform.position;
+                    size = camera.OrthographicSize;
+                    Cue(t, "preview");
+                }
+                if (phase == 8)
+                    Move(from, size, from + new Vector3(2f,-10f), 33f, (t-15f)/4.1f);
+                if (phase == 8 && t >= 19.25f)
+                {
+                    Click("RevealNext");
+                    from = camera.transform.position;
+                    size = camera.OrthographicSize;
+                    Cue(t, "next");
+                }
+                if (phase == 9)
+                    Move(from, size, from + new Vector3(-4f,3f), 26f, (t-19.25f)/3.4f);
+                if (phase == 9 && t >= 22.7f)
+                {
+                    from = camera.transform.position;
+                    size = camera.OrthographicSize;
+                    Call("RevealSessionCoordinator", "ToggleCanvas");
+                    to = camera.transform.position;
+                    targetSize = camera.OrthographicSize;
+                    Cue(t, "canvas");
+                }
+                if (phase == 10)
+                    Move(from, size, to, targetSize, (t-22.7f)/3.85f);
+                if (phase == 10 && t >= 28.1f) Cue(t, "homeward");
+                if (phase == 11)
+                    Move(to, targetSize, home, 13.5f, (t-28.1f)/4.65f);
+                if (phase == 11 && t >= 32.8f)
+                {
+                    Click("RevealReturn");
+                    Cue(t, "return");
+                }
+                if (phase == 12)
+                    Move(home,13.5f,home + new Vector3(1f,-1f),9f,(t-32.8f)/2.2f);
+            }
+            // Unity's movie clock keeps camera motion uniform even on frames
+            // that take longer to render as the full canvas comes into view.
+            Time.captureDeltaTime = 1f / TourRate;
+            yield return Record(name, 35.1f, Direct);
+            if (phase != 12) throw new InvalidOperationException("Incomplete camera tour");
+            File.WriteAllLines(Path.Combine(Root, "footage", name, "cues.txt"), cues);
+        }
+        finally
+        {
+            Time.captureDeltaTime = priorStep;
+            int depth = Traverse.Create(clock).Field("pauseCount").GetValue<int>();
+            for (int i = depth; i < pauseDepth; i++) clock.Pause(false);
+            clock.SetSpeed(speed);
+        }
+    }
+
+    private const int TourRate = 30;
+
+    private static IEnumerator Record(string name, float seconds, System.Action<float> direct = null)
+    {
+        // Stay on the GPU: copy the back buffer, scale it to 1080p, read it back asynchronously and
+        // encode on a worker, so recording does not slow the game it records.
+        string folder = Path.Combine(Driver.Root, "footage", Path.GetFileName(name));
+        Directory.CreateDirectory(folder);
+        var times = new System.Collections.Concurrent.ConcurrentDictionary<int, float>();
+        var jobs = new System.Collections.Concurrent.ConcurrentBag<System.Threading.Tasks.Task>();
+        // The back buffer can be larger than Screen.width on Retina displays: size the copy from one real capture.
+        yield return new WaitForEndOfFrame();
+        Texture2D probe = ScreenCapture.CaptureScreenshotAsTexture();
+        var screen = new RenderTexture(probe.width, probe.height, 0, RenderTextureFormat.ARGB32);
+        UnityEngine.Object.Destroy(probe);
+        // CaptureScreenshotIntoRenderTexture keeps the API's native row order; flip it upright where UVs start at the top.
+        Vector2 scale = SystemInfo.graphicsUVStartsAtTop ? new Vector2(1f, -1f) : Vector2.one;
+        Vector2 offset = SystemInfo.graphicsUVStartsAtTop ? new Vector2(0f, 1f) : Vector2.zero;
+        var small = new RenderTexture(1920, 1080, 0, RenderTextureFormat.ARGB32);
+        float start = Time.unscaledTime;
+        int index = 0, pending = 0;
+        int frameCount = Mathf.RoundToInt(TourRate * seconds);
+        while (direct == null ? Time.unscaledTime - start < seconds : index < frameCount)
+        {
+            yield return new WaitForEndOfFrame();
+            if (pending > 6)
+            {
+                if (direct != null) throw new InvalidOperationException("GPU readback fell behind the camera tour");
+                continue;
+            }
+            float elapsed = direct == null ? Time.unscaledTime - start : index / (float)TourRate;
+            direct?.Invoke(elapsed);
+            ScreenCapture.CaptureScreenshotIntoRenderTexture(screen);
+            Graphics.Blit(screen, small, scale, offset);
+            int n = index++;
+            times[n] = elapsed;
+            pending++;
+            UnityEngine.Rendering.AsyncGPUReadback.Request(small, 0, TextureFormat.RGBA32, request =>
+            {
+                pending--;
+                if (request.hasError) return;
+                byte[] raw = request.GetData<byte>().ToArray();
+                string path = Path.Combine(folder, $"{n:00000}.jpg");
+                jobs.Add(System.Threading.Tasks.Task.Run(() => File.WriteAllBytes(path,
+                    ImageConversion.EncodeArrayToJPG(raw, UnityEngine.Experimental.Rendering.GraphicsFormat.R8G8B8A8_UNorm, 1920, 1080, 0, 92))));
+            });
+        }
+        while (pending > 0) yield return null;
+        System.Threading.Tasks.Task.WaitAll(jobs.ToArray());
+        File.WriteAllLines(Path.Combine(folder, "times.txt"), Enumerable.Range(0, index).Select(k => times.TryGetValue(k, out float v) ? $"{v:F4}" : "nan"));
+        screen.Release();
+        small.Release();
     }
 
     private static string Hex(Color color) => "#" + ColorUtility.ToHtmlStringRGB(color);

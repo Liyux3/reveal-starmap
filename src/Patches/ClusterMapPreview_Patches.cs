@@ -1,4 +1,3 @@
-using System;
 using System.Collections.Generic;
 using HarmonyLib;
 using RevealStarMap.Runtime;
@@ -7,7 +6,7 @@ namespace RevealStarMap.Patches;
 
 internal static class StarMapPreviewQueryScope
 {
-    [ThreadStatic]
+    [System.ThreadStatic]
     private static int depth;
 
     internal static bool Active => depth > 0 && RevealSessionCoordinator.IsStarMapPreviewActive;
@@ -60,16 +59,15 @@ public static class ClusterGrid_GetVisibleEntitiesAtCell_Patch
             return;
         }
 
-        var visible = new List<ClusterGridEntity>(entities.Count);
+        // Vanilla returns a fresh list, already populated for analyzed cells.
+        if (__result.Count != 0) return;
         foreach (ClusterGridEntity entity in entities)
         {
             if (entity != null && entity.IsVisible)
             {
-                visible.Add(entity);
+                __result.Add(entity);
             }
         }
-
-        __result = visible;
     }
 }
 
@@ -94,62 +92,18 @@ public static class ClusterGrid_GetVisibleEntityOfLayerAtCell_Patch
     }
 }
 
-[HarmonyPatch(typeof(ClusterMapScreen), nameof(ClusterMapScreen.SelectHex))]
-public static class ClusterMapScreen_SelectHex_PreviewScope_Patch
+[HarmonyPatch]
+internal static class StarMapUiScopePatch
 {
-    public static void Prefix()
+    private static IEnumerable<System.Reflection.MethodBase> TargetMethods()
     {
-        StarMapPreviewQueryScope.Enter();
+        yield return AccessTools.Method(typeof(ClusterMapScreen), nameof(ClusterMapScreen.SelectHex));
+        yield return AccessTools.Method(typeof(ClusterMapScreen), "UpdateVis", new[] { typeof(bool) });
+        yield return AccessTools.Method(typeof(ClusterMapSelectTool), "UpdateHoveredSelectables");
+        yield return AccessTools.Method(typeof(ClusterMapHex), "TryGoTo");
     }
 
-    public static Exception? Finalizer(Exception? __exception)
-    {
-        StarMapPreviewQueryScope.Exit();
-        return __exception;
-    }
-}
+    internal static void Prefix() => StarMapPreviewQueryScope.Enter();
 
-[HarmonyPatch(typeof(ClusterMapScreen), "UpdateVis")]
-public static class ClusterMapScreen_UpdateVis_PreviewScope_Patch
-{
-    public static void Prefix()
-    {
-        StarMapPreviewQueryScope.Enter();
-    }
-
-    public static Exception? Finalizer(Exception? __exception)
-    {
-        StarMapPreviewQueryScope.Exit();
-        return __exception;
-    }
-}
-
-[HarmonyPatch(typeof(ClusterMapSelectTool), "UpdateHoveredSelectables")]
-public static class ClusterMapSelectTool_UpdateHoveredSelectables_PreviewScope_Patch
-{
-    public static void Prefix()
-    {
-        StarMapPreviewQueryScope.Enter();
-    }
-
-    public static Exception? Finalizer(Exception? __exception)
-    {
-        StarMapPreviewQueryScope.Exit();
-        return __exception;
-    }
-}
-
-[HarmonyPatch(typeof(ClusterMapHex), "TryGoTo")]
-public static class ClusterMapHex_TryGoTo_PreviewScope_Patch
-{
-    public static void Prefix()
-    {
-        StarMapPreviewQueryScope.Enter();
-    }
-
-    public static Exception? Finalizer(Exception? __exception)
-    {
-        StarMapPreviewQueryScope.Exit();
-        return __exception;
-    }
+    internal static void Finalizer() => StarMapPreviewQueryScope.Exit();
 }

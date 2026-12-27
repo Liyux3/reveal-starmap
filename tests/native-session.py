@@ -26,6 +26,13 @@ PENDING = MODS / ".reveal-starmap-restore.json"
 CANDIDATE, DRIVER = "liyux.RevealStarMapCandidate", "liyux.RevealStarMap.LiveProbe"
 PROFILE = {"mods.json": MODS / "mods.json", "kplayerprefs.yaml": USER / "kplayerprefs.yaml",
            "unlocks.json": USER / "unlocks.json", "config": MODS / "config/RevealStarMap"}
+# Explicitly opt in to subscribed peers for integration runs. Local development
+# and validation copies of those mods must stay out of the session.
+PEERS = {"1717463209": "BiggerCameraZoomOut", "3442937887": "Starmap_Shenanigans",
+         "3834424400": "InfiniteGalaxy"}
+WORKSHOP = set(os.environ.get("LIVE_PEERS", "").split())
+if not WORKSHOP.issubset(PEERS):
+    raise SystemExit("Unknown peer ID; use only the reviewed Workshop peers")
 UNITY_DOMAIN = "unity.Klei.Oxygen Not Included"
 GAME = "^/.*OxygenNotIncluded.app/Contents/MacOS/Oxygen Not Included( |$)"
 stop = False
@@ -46,7 +53,7 @@ def record(saved, created):
 def snapshot(saved):
     saved.mkdir()
     presence = {}
-    for name, path in PROFILE.items():
+    for name, path in profile_paths(WORKSHOP).items():
         presence[name] = path.exists()
         if path.is_dir():
             shutil.copytree(path, saved / name)
@@ -58,11 +65,17 @@ def snapshot(saved):
     record(saved, [])
 
 
+def profile_paths(peers):
+    return {**PROFILE, **{PEERS[key]: MODS / "config" / PEERS[key] for key in peers}}
+
+
 def restore():
     pending = json.loads(PENDING.read_text())
     saved = Path(pending["profile"])
     presence = json.loads((saved / "presence.json").read_text())
-    for name, path in PROFILE.items():
+    for name, path in profile_paths(PEERS).items():
+        if name not in presence:
+            continue
         if path.is_dir():
             shutil.rmtree(path)
         elif path.exists():
@@ -72,8 +85,22 @@ def restore():
     subprocess.run(["defaults", "import", UNITY_DOMAIN, str(saved / "unity.plist")], check=True)
     for module in pending["created"]:
         shutil.rmtree(LOCAL / module, ignore_errors=True)
+    # Check the restored profile before releasing the lock to a waiting project.
+    for name, path in profile_paths(PEERS).items():
+        if name not in presence:
+            continue
+        if presence[name] != path.exists():
+            raise RuntimeError("Restoration mismatch: " + name)
+        if path.is_file() and path.read_bytes() != (saved / name).read_bytes():
+            raise RuntimeError("Restoration mismatch: " + name)
+        if path.is_dir():
+            def files(folder):
+                return {file.relative_to(folder) for file in folder.rglob("*") if file.is_file()}
+            before = files(saved / name)
+            if before != files(path) or any((path / f).read_bytes() != (saved / name / f).read_bytes() for f in before):
+                raise RuntimeError("Restoration mismatch: " + name)
     PENDING.unlink()
-    log("Profile restored from " + str(saved))
+    log("Profile restored and verified from " + str(saved))
 
 
 def install(saved):
@@ -92,17 +119,30 @@ def install(saved):
     shutil.copy2(ROOT / "mod_info.yaml", driver / "mod_info.yaml")
 
     profile = json.loads(PROFILE["mods.json"].read_text())
+    installed = {m["label"]["id"] for m in profile["mods"] if m["label"]["distribution_platform"] == 1}
+    if not WORKSHOP.issubset(installed):
+        raise RuntimeError("Subscribe to all requested Workshop peers before running")
     for module in (CANDIDATE, DRIVER):
         profile["mods"].append({"label": {"distribution_platform": 0, "id": module, "title": module, "version": 0},
             "status": 1, "enabled": True, "enabledForDlc": [], "crash_count": 0,
             "reinstall_path": None, "staticID": module})
     for item in profile["mods"]:
         on = item["label"]["distribution_platform"] == 0 and item["label"]["id"] in (CANDIDATE, DRIVER)
+        on |= item["label"]["distribution_platform"] == 1 and item["label"]["id"] in WORKSHOP
         item.update(enabled=on, enabledForDlc=["EXPANSION1_ID"] if on else [], crash_count=0, reinstall_path=None)
     profile["mod_load_in_progress"] = False
     PROFILE["mods.json"].write_text(json.dumps(profile, indent=2))
     prefs = PROFILE["kplayerprefs.yaml"]
     text = re.sub(r"^(\s*Volume_\w+:)\s*.*$", r"\1 0", prefs.read_text(), flags=re.M)
+    if os.environ.get("LIVE_TUTORIAL") == "zh":
+        # ONI reapplies the saved display mode after Unity's command-line options.
+        for key, value in {"ResolutionWidth": 1920, "ResolutionHeight": 1080,
+                           "UIScalePref": 100, "FullScreen": 0, "SelectedLanguageType": "Preinstalled",
+                           "SelectedLanguageCode": "zh_klei"}.items():
+            text = re.sub(rf"^( +{key}:).*$", rf"\1 {value}", text, flags=re.M)
+        # The settings class supplies the advertised default keys in the recording.
+        PROFILE["config"].mkdir(parents=True, exist_ok=True)
+        (PROFILE["config"] / "config.json").write_text('{"Language":2}')
     prefs.write_text(re.sub(r"^(\s*EXPANSION1_ID\.ENABLED:).*$", r"\1 1", text, flags=re.M))
 
 

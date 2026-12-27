@@ -14,8 +14,27 @@ internal sealed class CardCanvas
 
     internal CardCanvas(int w, int h, Color32 fill = default)
     {
-        W = w; H = h; P = new Color32[w * h];
+        W = w; H = h; P = new Color32[checked(w * h)];
         if (fill.a != 0) for (int i = 0; i < P.Length; i++) P[i] = fill;
+    }
+
+    // Take ownership of a readback without another full-sized copy.
+    internal CardCanvas(int w, int h, Color32[] pixels)
+    {
+        if (w <= 0 || h <= 0 || pixels.Length != checked(w * h)) throw new ArgumentException(nameof(pixels));
+        W = w; H = h; P = pixels;
+    }
+
+    internal void FlipRows()
+    {
+        var row = new Color32[W];
+        for (int y = 0; y < H / 2; y++)
+        {
+            int top = y * W, bottom = (H - 1 - y) * W;
+            Array.Copy(P, top, row, 0, W);
+            Array.Copy(P, bottom, P, top, W);
+            Array.Copy(row, 0, P, bottom, W);
+        }
     }
 
     internal static Color32 Rgba(int r, int g, int b, int a = 255) => new Color32((byte)r, (byte)g, (byte)b, (byte)a);
@@ -271,19 +290,9 @@ internal sealed class CardCanvas
     // Unity textures are bottom-up; the canvas is top-down.
     internal static CardCanvas FromTexture(Texture2D tex)
     {
-        Color32[] src = tex.GetPixels32();
-        var c = new CardCanvas(tex.width, tex.height);
-        for (int y = 0; y < tex.height; y++) Array.Copy(src, (tex.height - 1 - y) * tex.width, c.P, y * tex.width, tex.width);
+        var c = new CardCanvas(tex.width, tex.height, tex.GetPixels32());
+        c.FlipRows();
         return c;
-    }
-
-    internal Texture2D ToTexture()
-    {
-        var tex = new Texture2D(W, H, TextureFormat.RGBA32, false);
-        var dst = new Color32[P.Length];
-        for (int y = 0; y < H; y++) Array.Copy(P, y * W, dst, (H - 1 - y) * W, W);
-        tex.SetPixels32(dst);
-        return tex;
     }
 
     internal CardCanvas Scaled(int w, int h)

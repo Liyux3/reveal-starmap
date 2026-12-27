@@ -7,7 +7,8 @@ internal static class RevealStarMapRuntime
 {
     internal static void TriggerStarmapHotkeyAction()
     {
-        if (SaveGame.Instance == null || Game.Instance == null || Game.Instance.IsLoading())
+        if (SaveGame.Instance == null || Game.Instance == null || Game.Instance.IsLoading() ||
+            MapExport.Framing || !RevealSessionCoordinator.Ready())
             return;
 
         // Always allow an active preview to end, even after changing the global action.
@@ -18,7 +19,7 @@ internal static class RevealStarMapRuntime
             return;
         }
 
-        SurveyCurrentMap();
+        if (!RevealStarMapSettingsManager.SurveyHotkeyConflict) SurveyCurrentMap();
     }
 
     private static void SurveyCurrentMap()

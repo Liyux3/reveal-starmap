@@ -15,7 +15,8 @@ public static class CameraController_ConstrainToWorld_Patch
 
     // Vanilla stops constraining once the view is larger than the world. Constrain here, before
     // Update publishes the camera to shaders and VisibleArea, so culling sees the final position.
-    [HarmonyPriority(Priority.Last)]
+    // Clamp before a predictive camera's final observer measures the correction.
+    [HarmonyPriority(Priority.VeryLow)]
     public static void Postfix(CameraController __instance)
     {
         CameraControllerVanillaBounds.Apply(__instance);
@@ -26,13 +27,13 @@ internal static class CameraControllerVanillaBounds
 {
     internal static void Apply(CameraController controller)
     {
+        Camera camera = Camera.main;
         if (Game.Instance == null || Game.Instance.IsLoading() || controller.FreeCameraEnabled ||
-            Camera.main == null)
+            camera == null || MapExport.Framing)
         {
             return;
         }
 
-        Camera camera = Camera.main;
         Ray lowerRay = camera.ViewportPointToRay(Vector3.one * 0.33f);
         Ray upperRay = camera.ViewportPointToRay(Vector3.one - Vector3.one * 0.33f);
         float lowerDistance = Mathf.Abs(lowerRay.origin.z / lowerRay.direction.z);
@@ -67,7 +68,8 @@ internal static class CameraControllerVanillaBounds
             boundsMin = world.minimumBounds * Grid.CellSizeInMeters;
             boundsMax = world.maximumBounds * Grid.CellSizeInMeters;
             boundsSize = new Vector2(world.Width, world.Height) * Grid.CellSizeInMeters;
-            upperBoundsY = boundsMax.y * 1.1f;
+            // The sky allowance belongs to this world, not to its offset on a tall canvas.
+            upperBoundsY = boundsMax.y + boundsSize.y * 0.1f;
         }
 
         Vector3 position = controller.transform.GetPosition();
@@ -87,7 +89,7 @@ internal static class CameraControllerVanillaBounds
 
         if (viewportHeight > boundsSize.y)
         {
-            position.y = (boundsMin.y + upperBoundsY) * 0.5f;
+            position.y = (boundsMin.y + boundsMax.y) * 0.5f;
         }
         else
         {
@@ -96,17 +98,6 @@ internal static class CameraControllerVanillaBounds
             position.y += correction;
         }
 
-        position.z = -100f;
-        controller.transform.SetPosition(position);
-    }
-}
-
-[HarmonyPatch(typeof(CameraController), "Update")]
-public static class CameraController_Update_ZoomLimit_Patch
-{
-    [HarmonyPriority(Priority.Last)]
-    public static void Prefix(CameraController __instance)
-    {
-        RevealSessionCoordinator.EnforcePreviewZoomLimit(__instance);
+        if (position != controller.transform.GetPosition()) controller.transform.SetPosition(position);
     }
 }

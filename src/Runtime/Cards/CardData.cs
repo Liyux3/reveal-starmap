@@ -1,11 +1,9 @@
 using System;
-using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
-using HarmonyLib;
 using UnityEngine;
 
 namespace RevealStarMap.Runtime.Cards;
@@ -27,10 +25,13 @@ internal sealed class CardData
     private static readonly HashSet<string> Metals = new HashSet<string>
         { "molten_copper", "molten_iron", "molten_gold", "molten_aluminum", "molten_cobalt", "molten_tungsten", "molten_niobium" };
 
-    internal WorldContainer World = null!;
+    internal int WorldId;
+    internal Vector2I Size, Offset;
+    internal bool Classified;
+    internal string Kind = string.Empty, More = string.Empty;
     internal string Name = string.Empty, Description = string.Empty, Seed = string.Empty, SetCode = string.Empty, Colony = string.Empty;
-    internal string[] Traits = Array.Empty<string>();
     internal List<CardGeyser> Geysers = new List<CardGeyser>();
+    private string tier = "Common";
     internal List<(ProcGen.SubWorld.ZoneType Zone, float Share)> Biomes = new List<(ProcGen.SubWorld.ZoneType, float)>();
     internal int Cycle, Index, SetSize, HiddenRank = 1;
     internal bool Start, Revealed;
@@ -51,17 +52,16 @@ internal sealed class CardData
         return m.Success ? m.Groups[1].Value : seed.Split('-').FirstOrDefault() ?? seed;
     }
 
-    internal string Tier
+    internal string Tier => tier;
+
+    private string FullTier()
     {
-        get
-        {
-            var kinds = new HashSet<string>(Kinds);
-            int metal = kinds.Count(Metals.Contains);
-            if (Start || metal >= 3) return "Ultra";
-            if (metal > 0 || kinds.Count >= 5) return "Rare";
-            if (kinds.Count >= 2 || Geysers.Sum(g => g.Count) >= 3) return "Uncommon";
-            return "Common";
-        }
+        var kinds = new HashSet<string>(Kinds);
+        int metal = kinds.Count(Metals.Contains);
+        if (Start || metal >= 3) return "Ultra";
+        if (metal > 0 || kinds.Count >= 5) return "Rare";
+        if (kinds.Count >= 2 || Geysers.Sum(g => g.Count) >= 3) return "Uncommon";
+        return "Common";
     }
 
     internal CardFinish Finish => FinishOf(Hash, Tier, Biomes.Count > 0 ? Biomes[0] : default);
@@ -87,59 +87,98 @@ internal sealed class CardData
 
     internal int Serial => (int)(Hash % 9999) + 1;
 
-    internal static List<CardData> ReadCluster(bool revealed)
+    // A single card needs the cluster order and hidden ranks, not every world's terrain.
+    internal static List<CardData> ReadCluster(bool revealed, int? selectedId)
     {
-        var worlds = ClusterManager.Instance.WorldContainers.Where(w => w != null && !w.IsModuleInterior)
-            .OrderBy(w => !w.IsStartWorld).ThenByDescending(w => w.WorldSize.x * w.WorldSize.y).ToList();
-        var cards = worlds.Select((w, i) => Read(w, i + 1, worlds.Count, revealed)).ToList();
+        var worlds = GridRevealRuntime.Asteroids();
+        string seed = CustomGameSettings.Instance?.GetSettingsCoordinate() ?? string.Empty;
+        var cards = new List<CardData>();
         int rank = 0;
-        foreach (CardData card in cards) if (IsHidden(card.Finish)) card.HiddenRank = ++rank;
-        return cards;
-    }
-
-    internal static CardData Read(WorldContainer world, int index, int setSize, bool revealed)
-    {
-        string seed = CustomGameSettings.Instance != null ? CustomGameSettings.Instance.GetSettingsCoordinate() : string.Empty;
-        var card = new CardData
+        for (int i = 0; i < worlds.Count; i++)
         {
-            World = world, Name = world.GetProperName(), Seed = seed, SetCode = SetCodeOf(seed),
-            Colony = SaveGame.Instance?.BaseName ?? string.Empty, Cycle = GameClock.Instance.GetCycle() + 1,
-            Index = index, SetSize = setSize, Start = world.IsStartWorld, Revealed = revealed,
-            Description = Regex.Replace(Strings.Get(world.worldDescription).String.Split(new[] { "\n\n" }, StringSplitOptions.None)[0], "<[^>]+>", "").Trim(),
-            Traits = world.WorldTraitIds?.Select(t => Strings.Get(ProcGen.SettingsCache.GetCachedWorldTrait(t, false)?.name ?? t).String).ToArray() ?? Array.Empty<string>()
-        };
-        card.Hash = HashOf(seed, card.Name);
-        card.Geysers = ReadGeysers(world);
-        card.Biomes = ReadBiomes(world);
-        return card;
+            var world = worlds[i];
+            // The game serializes the generated asteroid name separately from
+            // the editable proper name. Keep existing prints for ordinary worlds.
+            string? generated = world.GetComponent<AsteroidGridEntity>()?.Name;
+            uint hash = Identity(seed, generated, world.id);
+            // Secret finishes take precedence over tier and biome.
+            if (IsHidden(FinishOf(hash, "Common", default))) rank++;
+            if (selectedId.HasValue && world.id != selectedId.Value) continue;
+            cards.Add(Read(world, world.GetProperName(), hash, i + 1, rank));
+            if (selectedId.HasValue) break;
+        }
+        if (selectedId.HasValue && cards.Count == 0)
+        {
+            var interior = ClusterManager.Instance.GetWorld(selectedId.Value);
+            if (interior != null && interior.IsModuleInterior)
+            {
+                string name = interior.GetProperName();
+                cards.Add(Read(interior, name, Identity(seed, null, interior.id), 0, 0));
+            }
+        }
+        ReadGeysers(cards, revealed);
+        return cards;
+
+        CardData Read(WorldContainer world, string name, uint hash, int index, int hiddenRank)
+        {
+            var traits = world.WorldTraitIds;
+            return new CardData
+            {
+                WorldId = world.id, Size = world.WorldSize, Offset = world.WorldOffset,
+                Name = name, Seed = seed, Hash = hash, SetCode = SetCodeOf(seed),
+                Colony = SaveGame.Instance?.BaseName ?? string.Empty, Cycle = GameClock.Instance.GetCycle() + 1,
+                Index = index, HiddenRank = hiddenRank, SetSize = worlds.Count, Start = world.IsStartWorld, Revealed = revealed,
+                Description = string.IsNullOrWhiteSpace(world.worldDescription) ? string.Empty :
+                    Regex.Replace(Strings.Get(world.worldDescription).String.Split(new[] { "\n\n" }, StringSplitOptions.None)[0], "<[^>]+>", "").Trim(),
+                Kind = world.IsStartWorld ? RevealText.Get("card.start") : traits == null || traits.Count == 0
+                    ? RevealText.Get("card.asteroid")
+                    : string.Join(", ", traits.Take(2).Select(t => Strings.Get(ProcGen.SettingsCache.GetCachedWorldTrait(t, false)?.name ?? t).String)),
+                Classified = traits?.Any(t => t.IndexOf("Satellite", StringComparison.OrdinalIgnoreCase) >= 0) == true,
+                Biomes = ReadBiomes(world)
+            };
+        }
     }
 
-    private static List<CardGeyser> ReadGeysers(WorldContainer world)
+    internal static uint Identity(string seed, string? generated, int id) =>
+        HashOf(seed, string.IsNullOrWhiteSpace(generated)
+            ? "world:" + id.ToString(System.Globalization.CultureInfo.InvariantCulture) : generated!);
+
+    private static void ReadGeysers(List<CardData> cards, bool revealed)
     {
-        var found = new List<CardGeyser>();
+        var byWorld = cards.ToDictionary(c => c.WorldId);
         var seen = new HashSet<int>();
         foreach (Geyser g in UnityEngine.Object.FindObjectsByType<Geyser>(FindObjectsSortMode.None))
         {
             int cell = Grid.PosToCell(g);
-            if (!Grid.IsValidCell(cell) || Grid.WorldIdx[cell] != world.id) continue;
+            if (!Grid.IsValidCell(cell) || !byWorld.TryGetValue(Grid.WorldIdx[cell], out var card) || !seen.Add(cell)) continue;
             Vector2I xy = Grid.CellToXY(cell);
-            seen.Add(cell);
-            found.Add(new CardGeyser { Prefab = g.GetComponent<KPrefabID>().PrefabTag.Name, Name = g.GetProperName(), X = xy.x, Y = xy.y,
-                GramsPerSecond = g.configuration.GetAverageEmission() * 1000f });
+            var prefab = g.GetComponent<KPrefabID>();
+            if (prefab == null) continue;
+            card.Geysers.Add(new CardGeyser { Prefab = prefab.PrefabTag.Name, Name = g.GetProperName(), X = xy.x, Y = xy.y,
+                GramsPerSecond = g.GetComponent<Studyable>()?.Studied == true ? g.configuration?.GetAverageEmission() * 1000f : null });
         }
-        // Unexplored areas keep their worldgen spawns pending; the type is known, the output is not.
         var spawner = UnityEngine.Object.FindAnyObjectByType<WorldGenSpawner>();
-        if (spawner != null && AccessTools.Field(typeof(WorldGenSpawner), "spawnables")?.GetValue(spawner) is IEnumerable pending)
-            foreach (object o in pending)
+        if (spawner != null)
+            foreach (var spawn in spawner.GetSpawnables())
             {
-                if (!(AccessTools.Property(o.GetType(), "spawnInfo")?.GetValue(o) is TemplateClasses.Prefab p) || !p.id.StartsWith("Geyser")) continue;
-                int cell = Grid.XYToCell(p.location_x, p.location_y);
-                if (!Grid.IsValidCell(cell) || Grid.WorldIdx[cell] != world.id || seen.Contains(cell)) continue;
-                GameObject? prefab = Assets.TryGetPrefab(p.id);
-                found.Add(new CardGeyser { Prefab = p.id, Name = prefab != null ? prefab.GetProperName() : p.id, X = p.location_x, Y = p.location_y });
+                if (spawn.isSpawned || spawn.spawnInfo?.id == null || !spawn.spawnInfo.id.StartsWith("Geyser", StringComparison.Ordinal)) continue;
+                int cell = spawn.cell;
+                if (!Grid.IsValidCell(cell) || !byWorld.TryGetValue(Grid.WorldIdx[cell], out var card) || !seen.Add(cell)) continue;
+                Vector2I xy = Grid.CellToXY(cell);
+                string id = spawn.spawnInfo.id;
+                card.Geysers.Add(new CardGeyser { Prefab = id, Name = id, X = xy.x, Y = xy.y });
             }
-        // Analyzed first, then known types, then generic spawns whose type is still open.
-        return found.OrderBy(g => g.GramsPerSecond == null).ThenBy(g => g.Prefab == "GeyserGeneric").ThenBy(g => g.Name).ToList();
+        foreach (CardData card in cards)
+        {
+            // Rarity belongs to the full card. Hidden pins and tiles stay behind real terrain fog.
+            card.tier = card.FullTier();
+            if (!revealed) card.Geysers.RemoveAll(g => Grid.Visible[Grid.XYToCell(g.X, g.Y)] == 0);
+            card.Geysers = card.Geysers.OrderBy(g => g.GramsPerSecond == null)
+                .ThenBy(g => g.Prefab == "GeyserGeneric").ThenBy(g => g.Name, StringComparer.Ordinal)
+                .ThenBy(g => g.Y).ThenBy(g => g.X).ToList();
+            int extra = card.Geysers.Select(g => g.Prefab).Distinct().Count() - 6;
+            if (extra > 0) card.More = RevealText.Format("card.more", extra);
+        }
     }
 
     private static List<(ProcGen.SubWorld.ZoneType, float)> ReadBiomes(WorldContainer world)
@@ -166,7 +205,13 @@ internal sealed class CardData
         foreach (CardGeyser g in Geysers)
         {
             CardGeyser? same = tiles.FirstOrDefault(t => t.Prefab == g.Prefab);
-            if (same != null) { same.Count++; continue; }
+            if (same != null)
+            {
+                same.Count++;
+                // An aggregate rate is meaningful only when every geyser in the tile is studied.
+                same.GramsPerSecond += g.GramsPerSecond;
+                continue;
+            }
             tiles.Add(new CardGeyser { Prefab = g.Prefab, Name = g.Name, X = g.X, Y = g.Y, GramsPerSecond = g.GramsPerSecond });
         }
         return tiles;

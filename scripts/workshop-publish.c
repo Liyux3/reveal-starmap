@@ -8,12 +8,14 @@
 //
 //   workshop-publish SDK create  OWNER new  ZIP LISTING_DIR   RECEIPT
 //   workshop-publish SDK publish OWNER ITEM ZIP NOTE_FILE     RECEIPT
+//   workshop-publish SDK cover   OWNER ITEM IMAGE NOTE_FILE   RECEIPT
 //   workshop-publish SDK verify  OWNER ITEM ZIP MIN_TIMESTAMP RECEIPT
 //
 // create   publishes ZIP as a new private item with LISTING_DIR's title.txt, description.txt and
 //          preview.png or preview.jpg (under 1 MB), tagged like the first listing.
 // publish  stages ZIP in Steam Cloud and commits it to ITEM with the change note; title,
 //          description, tags, preview and visibility stay as they are.
+// cover    replaces ITEM's cover with IMAGE (PNG or JPEG under 1 MB) the same way, content untouched.
 // verify   downloads ITEM as the game (app 457140) and requires a regular file install,
 //          updated at or after MIN_TIMESTAMP, whose bytes equal ZIP.
 #include <dlfcn.h>
@@ -85,9 +87,10 @@ static unsigned char *read_file(const char *path, size_t limit, size_t *size) {
 }
 
 int main(int argc, char **argv) {
-    if (argc != 8 || (strcmp(argv[2], "create") && strcmp(argv[2], "publish") && strcmp(argv[2], "verify")))
-        fail("usage: workshop-publish SDK create|publish|verify OWNER new|ITEM ZIP LISTING_DIR|NOTE_FILE|MIN_TIMESTAMP RECEIPT");
-    bool create = !strcmp(argv[2], "create"), verify = !strcmp(argv[2], "verify");
+    if (argc != 8 || (strcmp(argv[2], "create") && strcmp(argv[2], "publish") && strcmp(argv[2], "cover") &&
+        strcmp(argv[2], "verify")))
+        fail("usage: workshop-publish SDK create|publish|cover|verify OWNER new|ITEM ZIP|IMAGE LISTING_DIR|NOTE_FILE|MIN_TIMESTAMP RECEIPT");
+    bool create = !strcmp(argv[2], "create"), cover = !strcmp(argv[2], "cover"), verify = !strcmp(argv[2], "verify");
     char *end;
     uint64_t owner = strtoull(argv[3], &end, 10);
     if (!owner || *end) fail("OWNER must be the item owner's SteamID64");
@@ -96,8 +99,10 @@ int main(int argc, char **argv) {
     if (!access(argv[7], F_OK)) fail("RECEIPT exists; reconcile it before another run");
 
     size_t zip_size = 0;
-    unsigned char *zip = read_file(argv[5], 10 * 1024 * 1024, &zip_size);
-    if (!zip || zip_size < 22 || memcmp(zip, "PK\x03\x04", 4)) fail("ZIP must be one ZIP file under 10 MB");
+    unsigned char *zip = read_file(argv[5], cover ? 1024 * 1024 : 10 * 1024 * 1024, &zip_size);
+    if (cover ? !zip || zip_size < 8 || (memcmp(zip, "\x89PNG", 4) && memcmp(zip, "\xff\xd8\xff", 3))
+              : !zip || zip_size < 22 || memcmp(zip, "PK\x03\x04", 4))
+        fail(cover ? "IMAGE must be a PNG or JPEG under 1 MB" : "ZIP must be one ZIP file under 10 MB");
 
     // Everything a submission needs is read before Steam starts, so a bad input never writes.
     char path[4096], *text = NULL, *title = NULL;
@@ -148,6 +153,7 @@ int main(int argc, char **argv) {
         (void *, const char *, const char *, uint32_t, const char *, const char *, int32_t, StringArray *, int32_t));
     LOAD(uint64_t, SteamAPI_ISteamRemoteStorage_CreatePublishedFileUpdateRequest, (void *, uint64_t));
     LOAD(bool, SteamAPI_ISteamRemoteStorage_UpdatePublishedFileFile, (void *, uint64_t, const char *));
+    LOAD(bool, SteamAPI_ISteamRemoteStorage_UpdatePublishedFilePreviewFile, (void *, uint64_t, const char *));
     LOAD(bool, SteamAPI_ISteamRemoteStorage_UpdatePublishedFileSetChangeDescription, (void *, uint64_t, const char *));
     LOAD(uint64_t, SteamAPI_ISteamRemoteStorage_CommitPublishedFileUpdate, (void *, uint64_t));
     LOAD(bool, SteamAPI_ISteamUGC_DownloadItem, (void *, uint64_t, bool));
@@ -199,7 +205,7 @@ int main(int argc, char **argv) {
     name = name ? name + 1 : argv[5];
     if (!storage || !SteamAPI_ISteamRemoteStorage_FileWrite(storage, name, zip, (int32_t)zip_size)) {
         SteamAPI_Shutdown();
-        fail("Steam Cloud did not accept the ZIP; nothing was submitted");
+        fail("Steam Cloud did not accept the file; nothing was submitted");
     }
     uint64_t call;
     int32_t callback;
@@ -218,7 +224,8 @@ int main(int argc, char **argv) {
     } else {
         uint64_t update = SteamAPI_ISteamRemoteStorage_CreatePublishedFileUpdateRequest(storage, item);
         if (!update || update == UINT64_MAX ||
-            !SteamAPI_ISteamRemoteStorage_UpdatePublishedFileFile(storage, update, name) ||
+            !(cover ? SteamAPI_ISteamRemoteStorage_UpdatePublishedFilePreviewFile(storage, update, name)
+                    : SteamAPI_ISteamRemoteStorage_UpdatePublishedFileFile(storage, update, name)) ||
             !SteamAPI_ISteamRemoteStorage_UpdatePublishedFileSetChangeDescription(storage, update, text)) {
             SteamAPI_Shutdown();
             fail("Steam rejected the update request; nothing was submitted");
